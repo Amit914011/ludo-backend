@@ -1,0 +1,238 @@
+export const MAX_PAYLOAD_BYTES = 2048;
+
+const isPlainObject = (v) =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+const isNonEmptyString = (v, max = 64) =>
+  typeof v === 'string' && v.trim().length > 0 && v.length <= max;
+
+const VALID_COLORS = new Set(['red', 'green', 'yellow', 'blue']);
+const isValidOptionalColor = (v) => v === undefined || VALID_COLORS.has(v);
+
+const EVENT_SCHEMAS = {
+  'presence:ping': {
+    required: [],
+    optional: [],
+    validate: () => null,
+  },
+  'queue:join': {
+    required: ['players', 'tier', 'rulesetId', 'actionId'],
+    optional: ['preferredColor'],
+    validate: (p) => {
+      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (!isNonEmptyString(p.tier, 32)) return 'invalid tier';
+      if (!isNonEmptyString(p.rulesetId, 32)) return 'invalid rulesetId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      if (!isValidOptionalColor(p.preferredColor)) return 'invalid preferredColor';
+      return null;
+    },
+  },
+  'queue:cancel': {
+    required: ['actionId'],
+    optional: [],
+    validate: (p) =>
+      isNonEmptyString(p.actionId, 64) ? null : 'invalid actionId',
+  },
+  'room:create': {
+    required: ['players', 'rulesetId', 'actionId'],
+    optional: ['preferredColor'],
+    validate: (p) => {
+      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (!isNonEmptyString(p.rulesetId, 32)) return 'invalid rulesetId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      if (!isValidOptionalColor(p.preferredColor)) return 'invalid preferredColor';
+      return null;
+    },
+  },
+  'room:join': {
+    required: ['code', 'actionId'],
+    optional: ['preferredColor'],
+    validate: (p) => {
+      if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      if (!isValidOptionalColor(p.preferredColor)) return 'invalid preferredColor';
+      return null;
+    },
+  },
+  'room:ready': {
+    required: ['ready', 'actionId'],
+    optional: ['code'],
+    validate: (p) => {
+      if (typeof p.ready !== 'boolean') return 'ready must be boolean';
+      if (p.code !== undefined && !isNonEmptyString(p.code, 16)) {
+        return 'invalid room code';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'room:leave': {
+    required: ['code', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'room:kick': {
+    required: ['code', 'userId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
+      if (!isNonEmptyString(p.userId, 64)) return 'invalid userId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'room:setPlayers': {
+    required: ['code', 'players', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
+      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'room:start': {
+    required: ['code', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'match:roll': {
+    required: ['matchId', 'turnId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.turnId, 64)) return 'invalid turnId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'match:move': {
+    required: ['matchId', 'turnId', 'tokenIndex', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.turnId, 64)) return 'invalid turnId';
+      if (
+        !Number.isInteger(p.tokenIndex) ||
+        p.tokenIndex < 0 ||
+        p.tokenIndex > 3
+      ) {
+        return 'tokenIndex must be 0..3';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'match:resync': {
+    required: ['matchId', 'lastSeq'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!Number.isInteger(p.lastSeq) || p.lastSeq < 0) {
+        return 'lastSeq must be >= 0';
+      }
+      return null;
+    },
+  },
+  'match:leave': {
+    required: ['matchId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'chat:quick': {
+    required: ['matchId', 'messageId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.messageId, 32)) return 'invalid messageId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'chat:emoji': {
+    required: ['matchId', 'emojiId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.emojiId, 32)) return 'invalid emojiId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+};
+
+export function validateSocketPayload(eventName, payload) {
+  const schema = EVENT_SCHEMAS[eventName];
+  if (!schema) {
+    return { ok: false, code: 'INVALID_PAYLOAD', message: 'Unknown event' };
+  }
+
+  if (!isPlainObject(payload)) {
+    return {
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+      message: 'Payload must be an object',
+    };
+  }
+
+  try {
+    const size = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+    if (size > MAX_PAYLOAD_BYTES) {
+      return {
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        message: 'Payload exceeds maximum allowed size',
+      };
+    }
+  } catch {
+    return {
+      ok: false,
+      code: 'INVALID_PAYLOAD',
+      message: 'Unserializable payload',
+    };
+  }
+
+  const allowedKeys = new Set([...schema.required, ...schema.optional]);
+  const keys = Object.keys(payload);
+
+  for (const key of keys) {
+    if (!allowedKeys.has(key)) {
+      return {
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        message: `Unknown field: ${key}`,
+      };
+    }
+  }
+
+  for (const reqKey of schema.required) {
+    if (!(reqKey in payload)) {
+      return {
+        ok: false,
+        code: 'INVALID_PAYLOAD',
+        message: `Missing required field: ${reqKey}`,
+      };
+    }
+  }
+
+  const customErr = schema.validate(payload);
+  if (customErr) {
+    return { ok: false, code: 'INVALID_PAYLOAD', message: customErr };
+  }
+
+  return { ok: true };
+}
+
+export const REGISTERED_CLIENT_EVENTS = Object.keys(EVENT_SCHEMAS);
