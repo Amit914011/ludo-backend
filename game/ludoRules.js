@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { getRuleset, normalizeRulesetId } from './rulesets.js';
 
 export const ORDER = ['red', 'green', 'yellow', 'blue'];
 
@@ -23,12 +24,13 @@ export function rollFairDice() {
   return crypto.randomInt(1, 7);
 }
 
-export function initTokens() {
+export function initTokens(tokensPerPlayer = 4) {
+  const arr = () => Array.from({ length: tokensPerPlayer }, () => 0);
   return {
-    red: [0, 0, 0, 0],
-    green: [0, 0, 0, 0],
-    yellow: [0, 0, 0, 0],
-    blue: [0, 0, 0, 0],
+    red: arr(),
+    green: arr(),
+    yellow: arr(),
+    blue: arr(),
   };
 }
 
@@ -40,12 +42,19 @@ export function isSafeAt(color, p) {
   return p >= 1 && p <= 51 && SAFE_IDX.has(trackIndex(color, p));
 }
 
-export function getValid(color, d, toks) {
+export function getValid(color, d, toks, options = {}) {
   const out = [];
+  const requireCapture = Boolean(options.requireCaptureToEnterHomeLane);
+  const hasCaptured = Boolean(options.hasCaptured);
   toks[color].forEach((p, i) => {
-    if (p === 0 ? d === 6 : p + d <= 57) {
-      out.push(i);
+    if (p === 0) {
+      if (d === 6) out.push(i);
+      return;
     }
+    const np = p + d;
+    if (np > 57) return;
+    if (requireCapture && !hasCaptured && np >= 52) return;
+    out.push(i);
   });
   return out;
 }
@@ -100,7 +109,10 @@ export function getRanking(winners, activeColors) {
   return [...winners, ...activeColors.filter((c) => !winners.includes(c))];
 }
 
-export function isGameOver(winners, playerCount) {
+export function isGameOver(winners, playerCount, endOnFirstFinish = false) {
+  if (endOnFirstFinish) {
+    return winners.length >= 1;
+  }
   return winners.length >= Math.max(1, playerCount - 1);
 }
 
@@ -118,18 +130,39 @@ export function getNextTurnIndex(turnIdx, activeColors, done) {
   return idx;
 }
 
-export function createMatchState(players, humanColor = 'red') {
+export function createMatchState(players, humanColor = 'red', rulesetId = 'classic@1') {
+  const ruleset = getRuleset(rulesetId) || getRuleset('classic@1');
+  const normId = normalizeRulesetId(ruleset.id);
   const activeColors = getActiveColors(players, humanColor);
   const startIdx = Math.max(0, activeColors.indexOf(humanColor));
-  return {
+  const base = {
     activeColors,
-    tokens: initTokens(),
+    tokens: initTokens(ruleset.tokensPerPlayer),
     turnIdx: startIdx,
     phase: 'roll',
     dice: null,
     validMoves: [],
     sixes: 0,
     winners: [],
+  };
+  if (normId === 'classic@1') {
+    return base;
+  }
+  return {
+    ...base,
+    rulesetId: normId,
+    homeLaneUnlocked: {
+      red: !ruleset.requireCaptureToEnterHomeLane,
+      green: !ruleset.requireCaptureToEnterHomeLane,
+      yellow: !ruleset.requireCaptureToEnterHomeLane,
+      blue: !ruleset.requireCaptureToEnterHomeLane,
+    },
+    capturesByColor: {
+      red: 0,
+      green: 0,
+      yellow: 0,
+      blue: 0,
+    },
   };
 }
 
@@ -164,7 +197,14 @@ export function applyMatchRoll(state, dice) {
     };
   }
 
-  const validMoves = getValid(currentColor, dice, state.tokens);
+  const ruleset = getRuleset(state.rulesetId || 'classic@1') || getRuleset('classic@1');
+  const hasCaptured = state.homeLaneUnlocked
+    ? Boolean(state.homeLaneUnlocked[currentColor])
+    : true;
+  const validMoves = getValid(currentColor, dice, state.tokens, {
+    requireCaptureToEnterHomeLane: ruleset.requireCaptureToEnterHomeLane,
+    hasCaptured,
+  });
   if (validMoves.length === 0) {
     return {
       ...state,
@@ -209,6 +249,7 @@ export function applyMatchMove(state, tokenIndex) {
     return state;
   }
 
+  const ruleset = getRuleset(state.rulesetId || 'classic@1') || getRuleset('classic@1');
   const np = steps[steps.length - 1];
   let nextTokens = {
     red: [...state.tokens.red],
@@ -228,14 +269,39 @@ export function applyMatchMove(state, tokenIndex) {
   );
   nextTokens = captureResult.tokens;
 
+  const nextUnlocked = state.homeLaneUnlocked
+    ? {
+        ...state.homeLaneUnlocked,
+        ...(captureResult.captured ? { [currentColor]: true } : {}),
+      }
+    : undefined;
+  const nextCaptures = state.capturesByColor
+    ? {
+        ...state.capturesByColor,
+        ...(captureResult.captured
+          ? {
+              [currentColor]:
+                (state.capturesByColor[currentColor] || 0) +
+                captureResult.capturedTokens.length,
+            }
+          : {}),
+      }
+    : undefined;
+
   const finished = nextTokens[currentColor].every((p) => p === 57);
   const nextWinners = finished
     ? recordFinishedPlayer(state.winners, currentColor)
     : state.winners;
 
-  if (isGameOver(nextWinners, state.activeColors.length)) {
+  const extraFields = {
+    ...(nextUnlocked ? { homeLaneUnlocked: nextUnlocked } : {}),
+    ...(nextCaptures ? { capturesByColor: nextCaptures } : {}),
+  };
+
+  if (isGameOver(nextWinners, state.activeColors.length, ruleset.endOnFirstFinish)) {
     return {
       ...state,
+      ...extraFields,
       tokens: nextTokens,
       phase: 'over',
       dice: null,
@@ -254,6 +320,7 @@ export function applyMatchMove(state, tokenIndex) {
   if (extra) {
     return {
       ...state,
+      ...extraFields,
       tokens: nextTokens,
       phase: 'roll',
       dice: null,
@@ -264,6 +331,7 @@ export function applyMatchMove(state, tokenIndex) {
 
   return {
     ...state,
+    ...extraFields,
     tokens: nextTokens,
     turnIdx: getNextTurnIndex(
       state.turnIdx,
@@ -276,4 +344,25 @@ export function applyMatchMove(state, tokenIndex) {
     sixes: 0,
     winners: nextWinners,
   };
+}
+
+export function rankByQuickProgress(state, activeColors) {
+  const winners = state.winners || [];
+  const captures = state.capturesByColor || {};
+  const remaining = activeColors.filter((c) => !winners.includes(c));
+  remaining.sort((a, b) => {
+    const toksA = state.tokens[a] || [];
+    const toksB = state.tokens[b] || [];
+    const sumA = toksA.reduce((acc, p) => acc + p, 0);
+    const sumB = toksB.reduce((acc, p) => acc + p, 0);
+    if (sumB !== sumA) return sumB - sumA;
+    const homeA = toksA.filter((p) => p === 57).length;
+    const homeB = toksB.filter((p) => p === 57).length;
+    if (homeB !== homeA) return homeB - homeA;
+    const capA = captures[a] || 0;
+    const capB = captures[b] || 0;
+    if (capB !== capA) return capB - capA;
+    return activeColors.indexOf(a) - activeColors.indexOf(b);
+  });
+  return [...winners, ...remaining];
 }

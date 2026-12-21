@@ -24,6 +24,11 @@ const matchSchema = new mongoose.Schema(
   {
     matchId: { type: String, required: true, unique: true, index: true },
     roomCode: { type: String, required: true },
+    kind: { type: String, default: 'quick_match' },
+    tier: { type: String, default: 'free' },
+    entryFee: { type: Number, default: 0 },
+    prizePool: { type: Number, default: 0 },
+    platformFee: { type: Number, default: 0 },
     rulesetId: { type: String, default: 'classic@1' },
     status: {
       type: String,
@@ -36,9 +41,11 @@ const matchSchema = new mongoose.Schema(
     turnCounter: { type: Number, required: true, default: 1 },
     turnId: { type: String, required: true, default: 'turn-1' },
     turnDeadline: { type: Number, required: true },
+    matchDeadline: { type: Number, default: null },
     state: { type: mongoose.Schema.Types.Mixed, required: true },
     players: { type: [matchPlayerSchema], default: [] },
     ranking: { type: mongoose.Schema.Types.Mixed, default: null },
+    rewards: { type: mongoose.Schema.Types.Mixed, default: [] },
     settlementKey: {
       type: String,
       unique: true,

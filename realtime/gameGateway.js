@@ -4,6 +4,23 @@ import { Server } from 'socket.io';
 import Match from '../models/Match.js';
 import MatchEvent from '../models/MatchEvent.js';
 import User from '../models/User.js';
+import { getRuleset } from '../game/rulesets.js';
+import { getTiersPublicConfig, isModeEnabled } from '../services/configService.js';
+import {
+  commitTierEntry,
+  releaseTierEntry,
+  reserveTierEntry,
+} from '../services/matchSettlementService.js';
+import {
+  computeMatchXpAwards,
+  grantMatchXp,
+} from '../services/progressService.js';
+import { recordVerifiedMatchForRewards } from '../services/rewardsService.js';
+import {
+  getBlockedSetForUser,
+  isBlockedBetween,
+  validateQuickChatItem,
+} from '../services/socialService.js';
 import { createMatchmakingService } from './matchmakingService.js';
 import { createOnlineMatchService } from './onlineMatchService.js';
 import {
@@ -88,6 +105,23 @@ export function attachGameGateway(httpServer, options = {}) {
     turnWindowMs: options.turnWindowMs,
     maxConsecutiveTimeouts: options.maxConsecutiveTimeouts,
     matchStore: options.matchStore || defaultMatchStore,
+    onMatchSettled:
+      options.onMatchSettled ||
+      (async (match, ranking, reason) => {
+        if (mongoose.connection.readyState !== 1) return;
+        await grantMatchXp({
+          match,
+          ranking,
+          reason,
+          onRewardHook: async ({ userId: uid, isWin }) => {
+            await recordVerifiedMatchForRewards({ userId: uid, isWin });
+          },
+        });
+      }),
+    computeXpPreview:
+      options.computeXpPreview ||
+      ((match, ranking, reason) =>
+        computeMatchXpAwards(match, ranking, reason)),
     persistEvent:
       options.persistEvent ||
       (async (entry) => {
@@ -127,6 +161,14 @@ export function attachGameGateway(httpServer, options = {}) {
     queueTimeoutMs: options.queueTimeoutMs,
     roomExpiryMs: options.roomExpiryMs,
     disconnectGraceMs: options.disconnectGraceMs,
+    onQueueRemoved: (entry) => {
+      if (entry?.reservationId && entry?.tier && entry.tier !== 'free') {
+        void releaseTierEntry({
+          userId: entry.userId,
+          reservationId: entry.reservationId,
+        }).catch(() => {});
+      }
+    },
     onMatchCreated: (roomSnapshot) => {
       onlineMatch.createMatch(roomSnapshot);
     },
@@ -219,7 +261,25 @@ export function attachGameGateway(httpServer, options = {}) {
     }
 
     const recentTimestamps = [];
+    const recentChatTimestamps = [];
     const seenActionIds = new Set();
+    const chatRateWindowMs = options.chatRateWindowMs ?? DEFAULT_RATE_WINDOW_MS;
+    const chatRateMaxEvents = options.chatRateMaxEvents ?? 3;
+
+    const checkChatRateLimit = () => {
+      const now = Date.now();
+      while (
+        recentChatTimestamps.length > 0 &&
+        now - recentChatTimestamps[0] > chatRateWindowMs
+      ) {
+        recentChatTimestamps.shift();
+      }
+      if (recentChatTimestamps.length >= chatRateMaxEvents) {
+        return false;
+      }
+      recentChatTimestamps.push(now);
+      return true;
+    };
 
     const checkRateLimit = () => {
       const now = Date.now();
@@ -249,7 +309,7 @@ export function attachGameGateway(httpServer, options = {}) {
     };
 
     for (const eventName of REGISTERED_CLIENT_EVENTS) {
-      socket.on(eventName, (payload, ack) => {
+      socket.on(eventName, async (payload, ack) => {
         const respondError = (code, message, actionId) => {
           const errObj = actionId ? { code, message, actionId } : { code, message };
           socket.emit('error', errObj);
@@ -291,6 +351,80 @@ export function attachGameGateway(httpServer, options = {}) {
           return;
         }
 
+        if (eventName === 'queue:join' || eventName === 'room:create') {
+          const rs = getRuleset(payload.rulesetId);
+          if (!rs) {
+            respondError(
+              'INVALID_MODE',
+              'Unknown game mode ruleset.',
+              payload.actionId,
+            );
+            return;
+          }
+          const modeOk =
+            options.allowAllModes === true ||
+            (await isModeEnabled(payload.rulesetId));
+          if (!modeOk) {
+            respondError(
+              'MODE_DISABLED',
+              'This game mode is currently disabled.',
+              payload.actionId,
+            );
+            return;
+          }
+        }
+
+        if (eventName === 'queue:join' && payload.tier !== 'free') {
+          const tiersCfg = await getTiersPublicConfig();
+          const liveEnabled =
+            options.liveCoinTiersEnabled !== undefined
+              ? options.liveCoinTiersEnabled
+              : tiersCfg.liveCoinTiersEnabled;
+          if (!liveEnabled) {
+            respondError(
+              'FEATURE_DISABLED',
+              'Paid coin tiers are currently disabled.',
+              payload.actionId,
+            );
+            return;
+          }
+          const reservationId = `res-${userId}-${payload.actionId}`;
+          const resResult = await reserveTierEntry({
+            userId,
+            tierId: payload.tier,
+            reservationId,
+          });
+          if (!resResult.ok) {
+            respondError(resResult.code, resResult.message, payload.actionId);
+            return;
+          }
+          const qResult = matchmaking.joinQueue(user, {
+            ...payload,
+            reservationId,
+          });
+          if (!qResult.ok) {
+            await releaseTierEntry({ userId, reservationId }).catch(() => {});
+            respondError(qResult.code, qResult.message, payload.actionId);
+            return;
+          }
+          if (qResult.status === 'matched' && qResult.room) {
+            await Promise.all(
+              qResult.room.players
+                .filter((p) => p.reservationId)
+                .map((p) =>
+                  commitTierEntry({
+                    userId: p.userId,
+                    reservationId: p.reservationId,
+                  }),
+                ),
+            );
+          }
+          if (typeof ack === 'function') {
+            ack(qResult);
+          }
+          return;
+        }
+
         const actionHandlers = {
           'queue:join': () => matchmaking.joinQueue(user, payload),
           'queue:cancel': () => matchmaking.cancelQueue(user),
@@ -326,10 +460,139 @@ export function attachGameGateway(httpServer, options = {}) {
           return;
         }
 
-        // Phase 15+ chat handlers will attach here.
+        if (eventName === 'chat:quick' || eventName === 'chat:emoji') {
+          const matchState = onlineMatch.getMatch(payload.matchId);
+          if (
+            !matchState ||
+            !matchState.players.some((p) => p.userId === userId)
+          ) {
+            respondError(
+              'NOT_IN_MATCH',
+              'You are not a participant in this match.',
+              payload.actionId,
+            );
+            return;
+          }
+
+          const isEmoji = eventName === 'chat:emoji';
+          const itemId = isEmoji ? payload.emojiId : payload.messageId;
+          const validItem = validateQuickChatItem({
+            kind: isEmoji ? 'emoji' : 'quick',
+            id: itemId,
+          });
+          if (!validItem) {
+            respondError(
+              'INVALID_CHAT_ID',
+              'Chat item is not in the approved list.',
+              payload.actionId,
+            );
+            return;
+          }
+
+          if (!checkChatRateLimit()) {
+            respondError(
+              'CHAT_RATE_LIMITED',
+              'Chat rate limit exceeded. Please wait.',
+              payload.actionId,
+            );
+            return;
+          }
+
+          const blockedSet =
+            mongoose.connection.readyState === 1
+              ? await getBlockedSetForUser(userId)
+              : new Set();
+
+          const chatPayload = {
+            matchId: payload.matchId,
+            userId,
+            displayName: user.displayName || user.username,
+            id: itemId,
+            ...(isEmoji
+              ? { emojiId: itemId, emoji: validItem.emoji }
+              : { messageId: itemId, text: validItem.text }),
+            ts: Date.now(),
+          };
+
+          for (const participant of matchState.players) {
+            if (blockedSet.has(participant.userId)) continue;
+            const targetSocket = activeSocketsByUser.get(participant.userId);
+            if (targetSocket) {
+              targetSocket.emit(eventName, chatPayload);
+            }
+          }
+
+          if (typeof ack === 'function') {
+            ack({ ok: true, ...chatPayload });
+          }
+          return;
+        }
+
+        if (eventName === 'room:invite' || eventName === 'match:rematchInvite') {
+          const room = matchmaking.getRoom(payload.roomCode);
+          if (!room) {
+            respondError(
+              'ROOM_NOT_FOUND',
+              'Room not found or expired.',
+              payload.actionId,
+            );
+            return;
+          }
+          if (!room.players.some((p) => p.userId === userId)) {
+            respondError(
+              'NOT_IN_ROOM',
+              'You must be inside the room to invite players.',
+              payload.actionId,
+            );
+            return;
+          }
+          if (room.state === 'started' || room.players.length >= room.maxPlayers) {
+            respondError(
+              'ROOM_UNAVAILABLE',
+              'Room is already full or started.',
+              payload.actionId,
+            );
+            return;
+          }
+
+          if (
+            mongoose.connection.readyState === 1 &&
+            (await isBlockedBetween(userId, payload.targetUserId))
+          ) {
+            respondError(
+              'BLOCKED',
+              'Cannot invite this player due to block settings.',
+              payload.actionId,
+            );
+            return;
+          }
+
+          const targetSocket = activeSocketsByUser.get(payload.targetUserId);
+          const invitePayload = {
+            roomCode: room.code,
+            maxPlayers: room.maxPlayers,
+            tier: room.tier,
+            fromUser: {
+              userId,
+              username: user.username,
+              displayName: user.displayName || user.username,
+              playerId: user.playerId || null,
+            },
+            ts: Date.now(),
+          };
+          if (targetSocket) {
+            targetSocket.emit(eventName, invitePayload);
+          }
+
+          if (typeof ack === 'function') {
+            ack({ ok: true, delivered: Boolean(targetSocket), roomCode: room.code });
+          }
+          return;
+        }
+
         respondError(
-          'NOT_IN_MATCH',
-          'Chat handlers are not enabled yet.',
+          'UNKNOWN_EVENT',
+          'Unsupported event.',
           payload.actionId,
         );
       });

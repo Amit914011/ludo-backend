@@ -1,10 +1,17 @@
 import {
+  computeTierPrizes,
+  settleMatchEconomy,
+} from '../services/matchSettlementService.js';
+import { getTierConfigSync } from '../services/configService.js';
+import { getRuleset, normalizeRulesetId } from '../game/rulesets.js';
+import {
   ORDER,
   applyMatchMove,
   applyMatchRoll,
   getMoveSteps,
   getRanking,
   initTokens,
+  rankByQuickProgress,
   resolveCapture,
   rollFairDice,
 } from '../game/ludoRules.js';
@@ -27,6 +34,14 @@ function serializeMatchState(match) {
     validMoves: [...match.state.validMoves],
     sixes: match.state.sixes,
     winners: [...match.state.winners],
+    ...(match.state.rulesetId ? { rulesetId: match.state.rulesetId } : {}),
+    ...(match.state.homeLaneUnlocked
+      ? { homeLaneUnlocked: { ...match.state.homeLaneUnlocked } }
+      : {}),
+    ...(match.state.capturesByColor
+      ? { capturesByColor: { ...match.state.capturesByColor } }
+      : {}),
+    ...(match.matchDeadline ? { matchDeadline: match.matchDeadline } : {}),
   };
 }
 
@@ -34,15 +49,22 @@ function serializeMatchRecord(match) {
   return {
     matchId: match.matchId,
     roomCode: match.roomCode,
+    kind: match.kind || 'quick_match',
+    tier: match.tier || 'free',
+    entryFee: match.entryFee || 0,
+    prizePool: match.prizePool || 0,
+    platformFee: match.platformFee || 0,
     rulesetId: match.rulesetId,
     status: match.status,
     seq: match.seq,
     turnCounter: match.turnCounter,
     turnId: match.turnId,
     turnDeadline: match.turnDeadline,
+    matchDeadline: match.matchDeadline || null,
     state: serializeMatchState(match),
     players: match.players.map((p) => ({ ...p })),
     ranking: match.ranking ? match.ranking.map((r) => ({ ...r })) : null,
+    rewards: match.rewards || [],
     settlementKey: match.settled ? match.matchId : undefined,
     settledAt: match.settledAt || null,
     endedReason: match.endedReason || null,
@@ -78,6 +100,8 @@ export function createOnlineMatchService(options = {}) {
   const joinMatchChannel = options.joinMatchChannel || (() => {});
   const leaveMatchChannel = options.leaveMatchChannel || (() => {});
   const onMatchEnded = options.onMatchEnded || (() => {});
+  const onMatchSettled = options.onMatchSettled || null;
+  const computeXpPreview = options.computeXpPreview || null;
 
   // matchId -> MatchRecord
   const matchesById = new Map();
@@ -85,6 +109,8 @@ export function createOnlineMatchService(options = {}) {
   const activeMatchByUser = new Map();
   // matchId -> Timeout
   const turnTimersByMatch = new Map();
+  // matchId -> match-time-limit Timeout (Quick mode)
+  const matchTimersByMatch = new Map();
   // matchId -> settled record (idempotency guard: settlementKey = matchId)
   const settledRecords = new Map();
 
@@ -93,6 +119,14 @@ export function createOnlineMatchService(options = {}) {
     if (t) {
       clearTimeout(t);
       turnTimersByMatch.delete(matchId);
+    }
+  };
+
+  const clearMatchTimer = (matchId) => {
+    const t = matchTimersByMatch.get(matchId);
+    if (t) {
+      clearTimeout(t);
+      matchTimersByMatch.delete(matchId);
     }
   };
 
@@ -147,12 +181,30 @@ export function createOnlineMatchService(options = {}) {
     });
   };
 
+  const buildQuickTimeoutRanking = (match) => {
+    const orderedColors = rankByQuickProgress(
+      match.state,
+      match.state.activeColors,
+    );
+    return orderedColors.map((color, idx) => {
+      const p = match.players.find((m) => m.color === color);
+      return {
+        rank: idx + 1,
+        color,
+        userId: p?.userId || null,
+        displayName: p?.displayName || color.toUpperCase(),
+        playerId: p?.playerId || null,
+      };
+    });
+  };
+
   const finalizeMatch = (match, reason, rankingOverride = null) => {
     if (match.settled || settledRecords.has(match.matchId)) {
       return settledRecords.get(match.matchId) || null;
     }
 
     clearTurnTimer(match.matchId);
+    clearMatchTimer(match.matchId);
     match.settled = true;
     match.settledAt = new Date();
     match.endedReason = reason;
@@ -168,30 +220,89 @@ export function createOnlineMatchService(options = {}) {
           ? []
           : buildRankingPayload(match);
 
+    const hasRolledOnce = match.events.some((e) => e.type === 'roll');
+    const isPreRollRefund =
+      reason === 'abandoned' &&
+      !hasRolledOnce &&
+      (match.entryFee || 0) > 0 &&
+      match.kind !== 'private';
+
+    let rewardsPayload = [];
+    if (isPreRollRefund) {
+      rewardsPayload = match.players.map((p) => ({
+        userId: p.userId,
+        rank: 0,
+        color: p.color,
+        coins: match.entryFee,
+        refunded: true,
+      }));
+    } else if (
+      match.tier &&
+      match.tier !== 'free' &&
+      match.kind !== 'private' &&
+      reason !== 'abandoned'
+    ) {
+      const calc = computeTierPrizes(
+        match.tier,
+        match.players.length,
+        match.ranking,
+      );
+      match.prizePool = calc.prizePool;
+      match.platformFee = calc.platformFee;
+      rewardsPayload = calc.payouts;
+    }
+
+    match.rewards = rewardsPayload;
+    const xpPayload = computeXpPreview
+      ? computeXpPreview(match, match.ranking, reason)
+      : [];
+
     const record = {
       settlementKey: match.matchId,
       matchId: match.matchId,
       status: match.status,
       reason,
       ranking: match.ranking,
+      rewards: rewardsPayload,
+      xp: xpPayload,
       settledAt: match.settledAt,
     };
     settledRecords.set(match.matchId, record);
 
     appendEvent(match, 'finish', null, match.turnId, null, {
       ranking: match.ranking,
+      rewards: rewardsPayload,
       reason,
       settlementKey: match.matchId,
     });
     persistMatchSnapshot(match);
+
+    if (
+      (match.entryFee || 0) > 0 &&
+      match.kind !== 'private' &&
+      (reason !== 'abandoned' || !hasRolledOnce)
+    ) {
+      void settleMatchEconomy({
+        match,
+        ranking: match.ranking,
+        reason,
+        hasRolledOnce,
+      }).catch(() => {});
+    }
+
+    if (typeof onMatchSettled === 'function') {
+      void Promise.resolve(
+        onMatchSettled(match, match.ranking, reason, hasRolledOnce),
+      ).catch(() => {});
+    }
 
     emitToMatch(match.matchId, 'match:finished', {
       matchId: match.matchId,
       seq: match.seq,
       reason,
       ranking: match.ranking,
-      rewards: [],
-      xp: [],
+      rewards: rewardsPayload,
+      xp: xpPayload,
     });
 
     for (const p of match.players) {
@@ -486,12 +597,33 @@ export function createOnlineMatchService(options = {}) {
     turnTimersByMatch.set(match.matchId, timer);
   }
 
+  function scheduleMatchTimer(match) {
+    clearMatchTimer(match.matchId);
+    if (!match.matchDeadline || match.settled || match.state.phase === 'over') {
+      return;
+    }
+    const delay = match.matchDeadline - Date.now();
+    if (delay <= 0) {
+      finalizeMatch(match, 'time_limit', buildQuickTimeoutRanking(match));
+      return;
+    }
+    const timer = setTimeout(() => {
+      matchTimersByMatch.delete(match.matchId);
+      const live = matchesById.get(match.matchId);
+      if (!live || live.settled || live.state.phase === 'over') return;
+      finalizeMatch(live, 'time_limit', buildQuickTimeoutRanking(live));
+    }, delay);
+    matchTimersByMatch.set(match.matchId, timer);
+  }
+
   const createMatch = (room) => {
     const matchId = room.matchId;
     if (!matchId || matchesById.has(matchId)) {
       return matchesById.get(matchId) || null;
     }
 
+    const ruleset = getRuleset(room.rulesetId) || getRuleset('classic@1');
+    const normRulesetId = normalizeRulesetId(ruleset.id);
     const roomColors = room.players.map((p) => p.color);
     const activeColors = ORDER.filter((c) => roomColors.includes(c));
     const players = room.players.map((p) => ({
@@ -507,26 +639,48 @@ export function createOnlineMatchService(options = {}) {
       autoplay: false,
     }));
 
+    const tierCfg = getTierConfigSync(room.tier || 'free');
+    const timeLimitMs = ruleset.timeLimitSeconds
+      ? options.quickMatchTimeLimitMs ?? ruleset.timeLimitSeconds * 1000
+      : null;
     const match = {
       matchId,
       roomCode: room.code,
+      kind: room.kind || 'quick_match',
+      tier: room.tier || 'free',
+      entryFee: room.kind === 'private' ? 0 : tierCfg.entryFee || 0,
+      prizePool: 0,
+      platformFee: 0,
       rulesetId: room.rulesetId || 'classic@1',
       status: 'active',
       players,
       state: {
         activeColors,
-        tokens: initTokens(),
+        tokens: initTokens(ruleset.tokensPerPlayer),
         turnIdx: 0,
         phase: 'roll',
         dice: null,
         validMoves: [],
         sixes: 0,
         winners: [],
+        ...(normRulesetId !== 'classic@1'
+          ? {
+              rulesetId: normRulesetId,
+              homeLaneUnlocked: {
+                red: !ruleset.requireCaptureToEnterHomeLane,
+                green: !ruleset.requireCaptureToEnterHomeLane,
+                yellow: !ruleset.requireCaptureToEnterHomeLane,
+                blue: !ruleset.requireCaptureToEnterHomeLane,
+              },
+              capturesByColor: { red: 0, green: 0, yellow: 0, blue: 0 },
+            }
+          : {}),
       },
       seq: 1,
       turnCounter: 1,
       turnId: 'turn-1',
       turnDeadline: Date.now() + turnWindowMs,
+      matchDeadline: timeLimitMs ? Date.now() + timeLimitMs : null,
       events: [],
       actionOutcomes: new Map(),
       ranking: null,
@@ -573,6 +727,7 @@ export function createOnlineMatchService(options = {}) {
     }
 
     scheduleTurnTimer(match);
+    scheduleMatchTimer(match);
     return match;
   };
 
@@ -595,6 +750,7 @@ export function createOnlineMatchService(options = {}) {
         turnCounter: doc.turnCounter || 1,
         turnId: doc.turnId || 'turn-1',
         turnDeadline: doc.turnDeadline || Date.now() + turnWindowMs,
+        matchDeadline: doc.matchDeadline || null,
         events: [],
         actionOutcomes: new Map(),
         ranking: null,
@@ -610,6 +766,7 @@ export function createOnlineMatchService(options = {}) {
         }
       }
       scheduleTurnTimer(match);
+      scheduleMatchTimer(match);
       restoredCount += 1;
     }
     return restoredCount;
@@ -981,6 +1138,10 @@ export function createOnlineMatchService(options = {}) {
         clearTimeout(timer);
       }
       turnTimersByMatch.clear();
+      for (const timer of matchTimersByMatch.values()) {
+        clearTimeout(timer);
+      }
+      matchTimersByMatch.clear();
       matchesById.clear();
       activeMatchByUser.clear();
     },

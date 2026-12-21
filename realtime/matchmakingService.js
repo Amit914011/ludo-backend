@@ -71,6 +71,7 @@ function serializeRoom(room) {
       color: p.color,
       ready: p.ready,
       connected: p.connected,
+      ...(p.reservationId ? { reservationId: p.reservationId } : {}),
     })),
   };
 }
@@ -86,6 +87,7 @@ export function createMatchmakingService(options = {}) {
   const joinRoomChannel = options.joinRoomChannel || (() => {});
   const leaveRoomChannel = options.leaveRoomChannel || (() => {});
   const onMatchCreated = options.onMatchCreated || (() => {});
+  const onQueueRemoved = options.onQueueRemoved || (() => {});
 
   // Queue buckets: key -> Array<QueueEntry>
   const queueBuckets = new Map();
@@ -200,7 +202,7 @@ export function createMatchmakingService(options = {}) {
       };
     }
 
-    const { players, tier, rulesetId, preferredColor } = payload;
+    const { players, tier, rulesetId, preferredColor, reservationId } = payload;
     const bucketKey = makeBucketKey(rulesetId, players, tier);
     const now = Date.now();
 
@@ -210,6 +212,7 @@ export function createMatchmakingService(options = {}) {
       displayName: user.displayName || user.username,
       playerId: user.playerId || null,
       preferredColor: preferredColor || null,
+      reservationId: reservationId || null,
       players,
       tier,
       rulesetId,
@@ -256,6 +259,7 @@ export function createMatchmakingService(options = {}) {
           color,
           ready: true,
           connected: true,
+          reservationId: m.reservationId || null,
         });
       }
 
@@ -309,6 +313,7 @@ export function createMatchmakingService(options = {}) {
       entry.timeoutTimer = setTimeout(() => {
         const removed = removeQueueEntry(userId);
         if (!removed) return;
+        onQueueRemoved(removed);
         emitToUser(userId, 'queue:status', {
           state: 'timeout',
           waitedMs: Date.now() - removed.joinedAt,
@@ -349,6 +354,8 @@ export function createMatchmakingService(options = {}) {
         message: 'Not currently in a matchmaking queue.',
       };
     }
+
+    onQueueRemoved(removed);
 
     const statusPayload = {
       state: 'cancelled',
@@ -790,7 +797,10 @@ export function createMatchmakingService(options = {}) {
 
   const handleDisconnect = (userId) => {
     // Always remove from matchmaking queue immediately on disconnect
-    removeQueueEntry(userId);
+    const removedQueue = removeQueueEntry(userId);
+    if (removedQueue) {
+      onQueueRemoved(removedQueue);
+    }
 
     const code = roomCodeByUser.get(userId);
     if (!code) return;

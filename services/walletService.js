@@ -753,3 +753,166 @@ export async function getWalletLedger(
     hasMore,
   };
 }
+
+export async function creditGems({
+  userId: rawUserId,
+  amount,
+  reason = 'earn',
+  refType = null,
+  refId = null,
+  idempotencyKey,
+  meta = {},
+}) {
+  const userId = String(rawUserId);
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return {
+      ok: false,
+      code: 'INVALID_AMOUNT',
+      message: 'Gem amount must be a positive integer.',
+    };
+  }
+  if (!idempotencyKey || typeof idempotencyKey !== 'string') {
+    return {
+      ok: false,
+      code: 'MISSING_IDEMPOTENCY_KEY',
+      message: 'idempotencyKey is required.',
+    };
+  }
+
+  await ensureWalletForUser(userId);
+  const existingEntry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+  if (existingEntry) {
+    const wallet = await flushPendingOps(userId);
+    return { ok: true, idempotent: true, wallet, entry: existingEntry };
+  }
+
+  const updated = await Wallet.findOneAndUpdate(
+    { userId, 'pendingOps.idempotencyKey': { $ne: idempotencyKey } },
+    [
+      {
+        $set: {
+          gems: { $add: ['$gems', amount] },
+          version: { $add: ['$version', 1] },
+          pendingOps: {
+            $concatArrays: [
+              '$pendingOps',
+              [
+                {
+                  idempotencyKey,
+                  currency: 'gems',
+                  amount,
+                  balanceAfter: { $add: ['$gems', amount] },
+                  reason,
+                  refType,
+                  refId,
+                  meta,
+                  createdAt: new Date(),
+                },
+              ],
+            ],
+          },
+        },
+      },
+    ],
+    { returnDocument: 'after', updatePipeline: true },
+  );
+
+  if (!updated) {
+    const wallet = await flushPendingOps(userId);
+    const entry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+    return { ok: true, idempotent: true, wallet, entry };
+  }
+
+  const wallet = await flushPendingOps(userId);
+  const entry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+  return { ok: true, idempotent: false, wallet, entry };
+}
+
+export async function debitGems({
+  userId: rawUserId,
+  amount,
+  reason = 'spend',
+  refType = null,
+  refId = null,
+  idempotencyKey,
+  meta = {},
+}) {
+  const userId = String(rawUserId);
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return {
+      ok: false,
+      code: 'INVALID_AMOUNT',
+      message: 'Gem amount must be a positive integer.',
+    };
+  }
+  if (!idempotencyKey || typeof idempotencyKey !== 'string') {
+    return {
+      ok: false,
+      code: 'MISSING_IDEMPOTENCY_KEY',
+      message: 'idempotencyKey is required.',
+    };
+  }
+
+  await ensureWalletForUser(userId);
+  const existingEntry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+  if (existingEntry) {
+    const wallet = await flushPendingOps(userId);
+    return { ok: true, idempotent: true, wallet, entry: existingEntry };
+  }
+
+  const updated = await Wallet.findOneAndUpdate(
+    {
+      userId,
+      gems: { $gte: amount },
+      'pendingOps.idempotencyKey': { $ne: idempotencyKey },
+    },
+    [
+      {
+        $set: {
+          gems: { $subtract: ['$gems', amount] },
+          version: { $add: ['$version', 1] },
+          pendingOps: {
+            $concatArrays: [
+              '$pendingOps',
+              [
+                {
+                  idempotencyKey,
+                  currency: 'gems',
+                  amount: -amount,
+                  balanceAfter: { $subtract: ['$gems', amount] },
+                  reason,
+                  refType,
+                  refId,
+                  meta,
+                  createdAt: new Date(),
+                },
+              ],
+            ],
+          },
+        },
+      },
+    ],
+    { returnDocument: 'after', updatePipeline: true },
+  );
+
+  if (!updated) {
+    const current = await Wallet.findOne({ userId });
+    const pendingDup = current?.pendingOps?.some(
+      (p) => p.idempotencyKey === idempotencyKey,
+    );
+    if (pendingDup || (await LedgerEntry.findOne({ idempotencyKey }).lean())) {
+      const wallet = await flushPendingOps(userId);
+      const entry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+      return { ok: true, idempotent: true, wallet, entry };
+    }
+    return {
+      ok: false,
+      code: 'INSUFFICIENT_GEMS',
+      message: 'Insufficient gem balance.',
+    };
+  }
+
+  const wallet = await flushPendingOps(userId);
+  const entry = await LedgerEntry.findOne({ idempotencyKey }).lean();
+  return { ok: true, idempotent: false, wallet, entry };
+}

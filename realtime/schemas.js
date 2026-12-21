@@ -171,6 +171,26 @@ const EVENT_SCHEMAS = {
       return null;
     },
   },
+  'room:invite': {
+    required: ['targetUserId', 'roomCode', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
+      if (!isNonEmptyString(p.roomCode, 12)) return 'invalid roomCode';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'match:rematchInvite': {
+    required: ['targetUserId', 'roomCode', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
+      if (!isNonEmptyString(p.roomCode, 12)) return 'invalid roomCode';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
 };
 
 export function validateSocketPayload(eventName, payload) {

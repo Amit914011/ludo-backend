@@ -6,7 +6,25 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 
 import authRoutes from './routes/authRoutes.js';
+import achievementsRoutes from './routes/achievementsRoutes.js';
+import adminRoutes from './routes/adminRoutes.js';
+import announcementsRoutes from './routes/announcementsRoutes.js';
+import configRoutes from './routes/configRoutes.js';
+import friendsRoutes from './routes/friendsRoutes.js';
+import inventoryRoutes from './routes/inventoryRoutes.js';
+import leaderboardsRoutes from './routes/leaderboardsRoutes.js';
+import matchesRoutes from './routes/matchesRoutes.js';
+import missionsRoutes from './routes/missionsRoutes.js';
+import moderationRoutes from './routes/moderationRoutes.js';
+import phase20Routes from './routes/phase20Routes.js';
+import profileRoutes from './routes/profileRoutes.js';
+import progressRoutes from './routes/progressRoutes.js';
+import rewardsRoutes from './routes/rewardsRoutes.js';
+import shopRoutes from './routes/shopRoutes.js';
+import tournamentsRoutes from './routes/tournamentsRoutes.js';
+import vipRoutes from './routes/vipRoutes.js';
 import walletRoutes from './routes/walletRoutes.js';
+import { getFriendIds } from './services/socialService.js';
 import { validateEnv } from './config/env.js';
 import { attachGameGateway } from './realtime/gameGateway.js';
 
@@ -17,6 +35,14 @@ const httpServer = http.createServer(app);
 let gateway = null;
 
 // Basic middleware
+const adminOrigin = process.env.ADMIN_ORIGIN || 'http://localhost:5173';
+app.use(
+  '/api/admin',
+  cors({
+    origin: adminOrigin,
+    credentials: true,
+  }),
+);
 app.use(cors());
 app.use(express.json({ limit: '20kb' }));
 
@@ -36,8 +62,40 @@ app.get('/api/health', (req, res) => {
 // Authentication routes
 app.use('/api/auth', authRoutes);
 
+// Public config routes
+app.use('/api/v1/config', configRoutes);
+
 // Wallet & Ledger routes
 app.use('/api/v1/wallet', walletRoutes);
+
+// Progress & XP routes
+app.use('/api/v1/progress', progressRoutes);
+
+// Rewards, Spin, Missions & Achievements routes
+app.use('/api/v1/rewards', rewardsRoutes);
+app.use('/api/v1/missions', missionsRoutes);
+app.use('/api/v1/achievements', achievementsRoutes);
+
+// Cosmetic Shop & Inventory routes
+app.use('/api/v1/shop', shopRoutes);
+app.use('/api/v1/inventory', inventoryRoutes);
+
+// Match History, Profiles & Leaderboards routes
+app.use('/api/v1/matches', matchesRoutes);
+app.use('/api/v1/leaderboards', leaderboardsRoutes);
+app.use('/api/v1', profileRoutes);
+
+// Friends & Moderation routes
+app.locals.getFriendIds = getFriendIds;
+app.locals.getGatewayPresence = (userId) =>
+  gateway ? gateway.getPresence(userId) : { status: 'offline', lastSeenAt: null };
+app.use('/api/v1/friends', friendsRoutes);
+app.use('/api/v1/tournaments', tournamentsRoutes);
+app.use('/api/v1', announcementsRoutes);
+app.use('/api/v1', vipRoutes);
+app.use('/api/v1', phase20Routes);
+app.use('/api/v1', moderationRoutes);
+app.use('/api/admin', adminRoutes);
 
 // Unknown routes
 app.use((req, res) => {
