@@ -88,6 +88,12 @@ const userSchema = new mongoose.Schema(
       maxlength: 100,
     },
 
+    profileImageUrl: {
+      type: String,
+      default: null,
+      maxlength: 512,
+    },
+
     countryCode: {
       type: String,
       uppercase: true,
@@ -100,6 +106,11 @@ const userSchema = new mongoose.Schema(
       type: String,
       enum: ['en', 'hi'],
       default: 'en',
+    },
+
+    tokenVersion: {
+      type: Number,
+      default: 0,
     },
 
     // Game progression

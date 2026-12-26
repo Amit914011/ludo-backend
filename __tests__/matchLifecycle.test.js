@@ -245,3 +245,46 @@ test('Active match and turn timer survive server process restart via matchStore'
     await gw2.cleanup();
   }
 });
+
+test('All players disconnecting abandons match after grace period and clears In Match status on reopen', async () => {
+  const { createOnlineMatchService } = await import('../realtime/onlineMatchService.js');
+  const endedMatches = [];
+  const svc = createOnlineMatchService({
+    abandonGraceMs: 40,
+    turnWindowMs: 5000,
+    onMatchEnded: (matchId, roomCode) => endedMatches.push({ matchId, roomCode }),
+  });
+
+  try {
+    const match = svc.createMatch({
+      matchId: 'm_abandon_1',
+      roomCode: 'RM1',
+      rulesetId: 'ludo_classic_2p',
+      players: [
+        { userId: 'u1', displayName: 'A', playerId: 'LA-1', seat: 0, color: 'red' },
+        { userId: 'u2', displayName: 'B', playerId: 'LA-2', seat: 1, color: 'yellow' },
+      ],
+    });
+
+    assert.equal(svc.getActiveMatchForUser('u1')?.matchId, match.matchId);
+    assert.equal(svc.getActiveMatchForUser('u2')?.matchId, match.matchId);
+
+    // Duplicate disconnect calls are idempotent and do not corrupt state
+    svc.handleDisconnect('u1');
+    svc.handleDisconnect('u1');
+    // Disconnecting u1 alone keeps u2 in the active match
+    assert.equal(svc.getActiveMatchForUser('u2')?.matchId, match.matchId);
+
+    // Disconnecting u2 leaves all active players disconnected -> abandoned after grace
+    svc.handleDisconnect('u2');
+    await new Promise((r) => setTimeout(r, 90));
+
+    assert.equal(endedMatches.length, 1);
+    assert.equal(svc.getActiveMatchForUser('u1'), null);
+    assert.equal(svc.getActiveMatchForUser('u2'), null);
+    assert.equal(svc.handleReconnect('u1'), null);
+    assert.equal(svc.handleReconnect('u2'), null);
+  } finally {
+    svc.dispose();
+  }
+});

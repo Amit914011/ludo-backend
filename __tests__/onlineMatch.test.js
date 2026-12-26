@@ -275,6 +275,18 @@ test('Server-authoritative 2P match: start, roll, move, rejection guards, idempo
     const finishedEvt = await finishedP;
     assert.equal(finishedEvt.ranking[0].userId, 'u2');
     assert.deepEqual(finishedEvt.rewards, []);
+
+    // After explicit leave, user is no longer active and reconnect does NOT emit match:active
+    assert.equal(gateway.onlineMatch.getActiveMatchForUser('u1'), null);
+    assert.equal(gateway.onlineMatch.hasUserLeftMatch('u1', matchId), true);
+    let sawActiveAfterLeave = false;
+    s1.disconnect();
+    const s1Re = await connectUser('u1');
+    s1Re.on('match:active', () => {
+      sawActiveAfterLeave = true;
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(sawActiveAfterLeave, false);
   } finally {
     await cleanup();
   }
@@ -331,6 +343,132 @@ test('Server-authoritative match completion on final token finish', async () => 
     const finishedEvt = await finishedP;
     assert.equal(finishedEvt.ranking[0].color, 'red');
     assert.equal(finishedEvt.ranking[1].color, 'yellow');
+  } finally {
+    await cleanup();
+  }
+});
+
+test('Server-authoritative 3P match: turn cycling across all 3 players and match completion', async () => {
+  // Deterministic dice sequence: 3 (red no-move -> green), 4 (green no-move -> yellow), 5 (yellow no-move -> red)
+  const diceQueue = [3, 4, 5];
+  const { connectUser, gateway, cleanup } = await startTestGateway(
+    makeUsers(['m3_1', 'm3_2', 'm3_3']),
+    {
+      rollDice: () => diceQueue.shift() ?? 1,
+    },
+  );
+
+  try {
+    const s1 = await connectUser('m3_1');
+    const s2 = await connectUser('m3_2');
+    const s3 = await connectUser('m3_3');
+
+    const start1P = waitForEvent(s1, 'match:start');
+    const start2P = waitForEvent(s2, 'match:start');
+    const start3P = waitForEvent(s3, 'match:start');
+
+    await emitWithAck(s1, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: '3p-q1',
+    });
+    await emitWithAck(s2, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: '3p-q2',
+    });
+    await emitWithAck(s3, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: '3p-q3',
+    });
+
+    const [m1, m2, m3] = await Promise.all([start1P, start2P, start3P]);
+    assert.equal(m1.players.length, 3);
+    assert.deepEqual(m1.state.activeColors, ['red', 'green', 'yellow']);
+    assert.equal(m1.state.turnIdx, 0);
+
+    // 1. Red rolls 3 (no legal move) -> turn advances to green (idx 1)
+    const r1 = await emitWithAck(s1, 'match:roll', {
+      matchId: m1.matchId,
+      turnId: m1.turnId,
+      actionId: '3p-r1',
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.value, 3);
+    assert.equal(r1.state.turnIdx, 1);
+
+    // 2. Green rolls 4 (no legal move) -> turn advances to yellow (idx 2)
+    const r2 = await emitWithAck(s2, 'match:roll', {
+      matchId: m2.matchId,
+      turnId: r1.turnId,
+      actionId: '3p-r2',
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.value, 4);
+    assert.equal(r2.state.turnIdx, 2);
+
+    // 3. Yellow rolls 5 (no legal move) -> turn cycles back to red (idx 0)
+    const r3 = await emitWithAck(s3, 'match:roll', {
+      matchId: m3.matchId,
+      turnId: r2.turnId,
+      actionId: '3p-r3',
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.value, 5);
+    assert.equal(r3.state.turnIdx, 0);
+
+    // Verify 3P sequential finishing: 1st finisher (red) keeps match running, 2nd finisher (green) ends match
+    const match = gateway.onlineMatch.getMatch(m1.matchId);
+    match.state.tokens.red = [57, 57, 57, 55];
+    match.state.tokens.green = [57, 57, 57, 55];
+    diceQueue.push(2, 2);
+
+    const rollWinRed = await emitWithAck(s1, 'match:roll', {
+      matchId: m1.matchId,
+      turnId: r3.turnId,
+      actionId: '3p-win-roll-red',
+    });
+    assert.equal(rollWinRed.ok, true);
+
+    const moveWinRed = await emitWithAck(s1, 'match:move', {
+      matchId: m1.matchId,
+      turnId: rollWinRed.turnId,
+      tokenIndex: 3,
+      actionId: '3p-win-move-red',
+    });
+    assert.equal(moveWinRed.ok, true);
+    assert.deepEqual(moveWinRed.state.winners, ['red']);
+    assert.equal(moveWinRed.state.phase, 'roll');
+    assert.equal(moveWinRed.state.turnIdx, 1); // green's turn
+
+    const rollWinGreen = await emitWithAck(s2, 'match:roll', {
+      matchId: m1.matchId,
+      turnId: moveWinRed.turnId,
+      actionId: '3p-win-roll-green',
+    });
+    assert.equal(rollWinGreen.ok, true);
+
+    const finishedP = waitForEvent(s3, 'match:finished');
+    const moveWinGreen = await emitWithAck(s2, 'match:move', {
+      matchId: m1.matchId,
+      turnId: rollWinGreen.turnId,
+      tokenIndex: 3,
+      actionId: '3p-win-move-green',
+    });
+    assert.equal(moveWinGreen.ok, true);
+    assert.equal(moveWinGreen.state.phase, 'over');
+    assert.deepEqual(moveWinGreen.state.winners, ['red', 'green']);
+
+    const finishedEvt = await finishedP;
+    assert.equal(finishedEvt.ranking.length, 3);
+    assert.deepEqual(
+      finishedEvt.ranking.map((r) => r.color),
+      ['red', 'green', 'yellow'],
+    );
   } finally {
     await cleanup();
   }

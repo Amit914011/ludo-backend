@@ -32,12 +32,16 @@ function assignSeatColor(maxPlayers, occupiedPlayers, preferredColor) {
   const usedColors = new Set(occupiedPlayers.map((p) => p.color));
   if (
     preferredColor &&
-    allowed.includes(preferredColor) &&
+    COLORS_4P.includes(preferredColor) &&
     !usedColors.has(preferredColor)
   ) {
     return preferredColor;
   }
-  return allowed.find((c) => !usedColors.has(c)) || allowed[0];
+  return (
+    allowed.find((c) => !usedColors.has(c)) ||
+    COLORS_4P.find((c) => !usedColors.has(c)) ||
+    allowed[0]
+  );
 }
 
 function nextSeatIndex(maxPlayers, occupiedPlayers) {
@@ -67,6 +71,10 @@ function serializeRoom(room) {
       username: p.username,
       displayName: p.displayName,
       playerId: p.playerId,
+      avatar: p.avatar || 'default',
+      profileImageUrl: p.profileImageUrl || null,
+      ...(typeof p.level === 'number' ? { level: p.level } : {}),
+      ...(typeof p.coins === 'number' ? { coins: p.coins } : {}),
       seat: p.seat,
       color: p.color,
       ready: p.ready,
@@ -211,6 +219,10 @@ export function createMatchmakingService(options = {}) {
       username: user.username,
       displayName: user.displayName || user.username,
       playerId: user.playerId || null,
+      avatar: user.avatar || 'default',
+      profileImageUrl: user.profileImageUrl || null,
+      ...(typeof user.level === 'number' ? { level: user.level } : {}),
+      ...(typeof user.coins === 'number' ? { coins: user.coins } : {}),
       preferredColor: preferredColor || null,
       reservationId: reservationId || null,
       players,
@@ -255,6 +267,10 @@ export function createMatchmakingService(options = {}) {
           username: m.username,
           displayName: m.displayName,
           playerId: m.playerId,
+          avatar: m.avatar || 'default',
+          profileImageUrl: m.profileImageUrl || null,
+          ...(typeof m.level === 'number' ? { level: m.level } : {}),
+          ...(typeof m.coins === 'number' ? { coins: m.coins } : {}),
           seat,
           color,
           ready: true,
@@ -380,6 +396,13 @@ export function createMatchmakingService(options = {}) {
     }
 
     const { players, rulesetId, preferredColor } = payload;
+    if (preferredColor !== undefined && !COLORS_4P.includes(preferredColor)) {
+      return {
+        ok: false,
+        code: 'INVALID_COLOR',
+        message: 'Invalid token color selected.',
+      };
+    }
     const code = generateRoomCode(roomsByCode);
     const color = assignSeatColor(players, [], preferredColor);
 
@@ -399,6 +422,9 @@ export function createMatchmakingService(options = {}) {
           username: user.username,
           displayName: user.displayName || user.username,
           playerId: user.playerId || null,
+          avatar: user.avatar || 'default',
+          ...(typeof user.level === 'number' ? { level: user.level } : {}),
+          ...(typeof user.coins === 'number' ? { coins: user.coins } : {}),
           seat: 0,
           color,
           ready: true,
@@ -472,6 +498,32 @@ export function createMatchmakingService(options = {}) {
       };
     }
 
+    if (payload.preferredColor !== undefined && !COLORS_4P.includes(payload.preferredColor)) {
+      return {
+        ok: false,
+        code: 'INVALID_COLOR',
+        message: 'Invalid token color selected.',
+      };
+    }
+
+    const usedColors = new Set(room.players.map((p) => p.color));
+    const availableColors = COLORS_4P.filter((c) => !usedColors.has(c));
+    if (payload.preferredColor && usedColors.has(payload.preferredColor)) {
+      return {
+        ok: false,
+        code: 'COLOR_TAKEN',
+        message: 'Selected token color is already taken in this room.',
+        availableColors,
+      };
+    }
+    if (availableColors.length === 0) {
+      return {
+        ok: false,
+        code: 'NO_COLORS_AVAILABLE',
+        message: 'No unique token colors remain in this room.',
+      };
+    }
+
     const seat = nextSeatIndex(room.maxPlayers, room.players);
     const color = assignSeatColor(
       room.maxPlayers,
@@ -484,6 +536,10 @@ export function createMatchmakingService(options = {}) {
       username: user.username,
       displayName: user.displayName || user.username,
       playerId: user.playerId || null,
+      avatar: user.avatar || 'default',
+      profileImageUrl: user.profileImageUrl || null,
+      ...(typeof user.level === 'number' ? { level: user.level } : {}),
+      ...(typeof user.coins === 'number' ? { coins: user.coins } : {}),
       seat,
       color,
       ready: false,
@@ -882,6 +938,8 @@ export function createMatchmakingService(options = {}) {
       return r ? serializeRoom(r) : null;
     },
     getUserRoomCode: (userId) => roomCodeByUser.get(userId) || null,
+    isUserBusy: (userId) =>
+      queueByUser.has(userId) || roomCodeByUser.has(userId),
     getQueueSize: (rulesetId, players, tier) =>
       (queueBuckets.get(makeBucketKey(rulesetId, players, tier)) || []).length,
     dispose,

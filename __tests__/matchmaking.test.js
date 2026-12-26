@@ -386,3 +386,71 @@ test('Private Rooms: expiry, invalid code, malformed payload, and reconnect pres
     await cleanup();
   }
 });
+
+test('Quick Match 3P: isolates from 2P/4P queues, waits at 1-2 players, and matches exactly 3 players', async () => {
+  const { connectUser, cleanup } = await startTestGateway(
+    makeUsers(['p3_1', 'p3_2', 'p3_3', 'p2_other']),
+  );
+  try {
+    const s1 = await connectUser('p3_1');
+    const s2 = await connectUser('p3_2');
+    const s3 = await connectUser('p3_3');
+    const s2p = await connectUser('p2_other');
+
+    // 2P player joins 2P queue — must not mix with 3P queue
+    const r2p = await emitWithAck(s2p, 'queue:join', {
+      players: 2,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: 'q-2p-only',
+    });
+    assert.equal(r2p.ok, true);
+    assert.equal(r2p.status, 'searching');
+
+    // 1st and 2nd 3P players wait in queue (cannot start with 1 or 2)
+    const r1 = await emitWithAck(s1, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: 'q-3p-1',
+    });
+    assert.equal(r1.ok, true);
+    assert.equal(r1.status, 'searching');
+    assert.equal(r1.playersNeeded, 3);
+
+    const r2 = await emitWithAck(s2, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: 'q-3p-2',
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.status, 'searching');
+    assert.equal(r2.playersFound, 2);
+
+    // 3rd 3P player joins -> all 3 match together with distinct seats & colors
+    const start1P = waitForEvent(s1, 'match:start');
+    const start2P = waitForEvent(s2, 'match:start');
+    const start3P = waitForEvent(s3, 'match:start');
+
+    const r3 = await emitWithAck(s3, 'queue:join', {
+      players: 3,
+      tier: 'free',
+      rulesetId: 'classic@1',
+      actionId: 'q-3p-3',
+    });
+    assert.equal(r3.ok, true);
+    assert.equal(r3.status, 'matched');
+
+    const [m1, m2, m3] = await Promise.all([start1P, start2P, start3P]);
+    assert.equal(m1.matchId, m2.matchId);
+    assert.equal(m2.matchId, m3.matchId);
+    assert.equal(m1.players.length, 3);
+    assert.deepEqual(
+      m1.players.map((p) => p.color),
+      ['red', 'green', 'yellow'],
+    );
+  } finally {
+    await cleanup();
+  }
+});

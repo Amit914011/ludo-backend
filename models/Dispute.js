@@ -5,7 +5,7 @@ const disputeSchema = new mongoose.Schema(
     userId: { type: String, required: true, index: true },
     type: {
       type: String,
-      enum: ['wallet_discrepancy', 'missing_reward', 'match_result', 'tournament_result'],
+      enum: ['wallet_discrepancy', 'missing_reward', 'match_result', 'tournament_result', 'APPEAL'],
       required: true,
     },
     matchId: { type: String, default: null },

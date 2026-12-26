@@ -15,11 +15,66 @@ const EVENT_SCHEMAS = {
     optional: [],
     validate: () => null,
   },
+  'presence:list': {
+    required: [],
+    optional: [],
+    validate: () => null,
+  },
+  'quickmatch:invite': {
+    required: ['opponentIds', 'players', 'tier', 'rulesetId', 'actionId'],
+    optional: ['preferredColor'],
+    validate: (p) => {
+      if (p.players !== 2 && p.players !== 3 && p.players !== 4) {
+        return 'players must be 2, 3, or 4';
+      }
+      if (!Array.isArray(p.opponentIds)) return 'opponentIds must be an array';
+      if (p.opponentIds.length !== p.players - 1) {
+        return `opponentIds must contain exactly ${p.players - 1} opponent(s)`;
+      }
+      const seen = new Set();
+      for (const id of p.opponentIds) {
+        if (!isNonEmptyString(id, 64)) return 'invalid opponentId';
+        if (seen.has(id)) return 'duplicate opponentIds are not allowed';
+        seen.add(id);
+      }
+      if (!isNonEmptyString(p.tier, 32)) return 'invalid tier';
+      if (!isNonEmptyString(p.rulesetId, 32)) return 'invalid rulesetId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      if (!isValidOptionalColor(p.preferredColor)) return 'invalid preferredColor';
+      return null;
+    },
+  },
+  'quickmatch:respond': {
+    required: ['inviteId', 'accept', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.inviteId, 64)) return 'invalid inviteId';
+      if (typeof p.accept !== 'boolean') return 'accept must be boolean';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'quickmatch:cancelInvite': {
+    required: ['inviteId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.inviteId, 64)) return 'invalid inviteId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'quickmatch:pending': {
+    required: [],
+    optional: [],
+    validate: () => null,
+  },
   'queue:join': {
     required: ['players', 'tier', 'rulesetId', 'actionId'],
     optional: ['preferredColor'],
     validate: (p) => {
-      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (p.players !== 2 && p.players !== 3 && p.players !== 4) {
+        return 'players must be 2, 3, or 4';
+      }
       if (!isNonEmptyString(p.tier, 32)) return 'invalid tier';
       if (!isNonEmptyString(p.rulesetId, 32)) return 'invalid rulesetId';
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
@@ -37,7 +92,9 @@ const EVENT_SCHEMAS = {
     required: ['players', 'rulesetId', 'actionId'],
     optional: ['preferredColor'],
     validate: (p) => {
-      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (p.players !== 2 && p.players !== 3 && p.players !== 4) {
+        return 'players must be 2, 3, or 4';
+      }
       if (!isNonEmptyString(p.rulesetId, 32)) return 'invalid rulesetId';
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
       if (!isValidOptionalColor(p.preferredColor)) return 'invalid preferredColor';
@@ -90,7 +147,9 @@ const EVENT_SCHEMAS = {
     optional: [],
     validate: (p) => {
       if (!isNonEmptyString(p.code, 16)) return 'invalid room code';
-      if (p.players !== 2 && p.players !== 4) return 'players must be 2 or 4';
+      if (p.players !== 2 && p.players !== 3 && p.players !== 4) {
+        return 'players must be 2, 3, or 4';
+      }
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
       return null;
     },
@@ -187,6 +246,118 @@ const EVENT_SCHEMAS = {
     validate: (p) => {
       if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
       if (!isNonEmptyString(p.roomCode, 12)) return 'invalid roomCode';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamChat:join': {
+    required: ['matchId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamChat:send': {
+    required: ['matchId', 'text', 'actionId'],
+    optional: ['replyToMessageId'],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (typeof p.text !== 'string') return 'text must be a string';
+      if (
+        p.replyToMessageId !== undefined &&
+        !isNonEmptyString(p.replyToMessageId, 64)
+      ) {
+        return 'invalid replyToMessageId';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamChat:react': {
+    required: ['matchId', 'messageId', 'emoji', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.messageId, 64)) return 'invalid messageId';
+      if (!isNonEmptyString(p.emoji, 16)) return 'invalid emoji';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamChat:typing': {
+    required: ['matchId', 'isTyping', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (typeof p.isTyping !== 'boolean') return 'isTyping must be boolean';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamChat:leave': {
+    required: ['matchId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:join': {
+    required: ['matchId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:offer': {
+    required: ['matchId', 'targetUserId', 'sdp', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
+      if (!isPlainObject(p.sdp) || typeof p.sdp.sdp !== 'string') {
+        return 'invalid sdp';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:answer': {
+    required: ['matchId', 'targetUserId', 'sdp', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
+      if (!isPlainObject(p.sdp) || typeof p.sdp.sdp !== 'string') {
+        return 'invalid sdp';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:iceCandidate': {
+    required: ['matchId', 'targetUserId', 'candidate', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.targetUserId, 64)) return 'invalid targetUserId';
+      if (!isPlainObject(p.candidate) || typeof p.candidate.candidate !== 'string') {
+        return 'invalid ice candidate';
+      }
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:leave': {
+    required: ['matchId', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
       return null;
     },

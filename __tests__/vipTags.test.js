@@ -42,6 +42,11 @@ test.before(async () => {
     VipPerkClaim.deleteMany({}),
     UserTag.deleteMany({}),
   ]);
+  await Promise.all([
+    VipGrant.init(),
+    VipPerkClaim.init(),
+    UserTag.init(),
+  ]);
 
   userA = await User.create({
     username: 'p18_vip_user',

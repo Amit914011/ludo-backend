@@ -6,6 +6,10 @@ const matchPlayerSchema = new mongoose.Schema(
     username: { type: String, default: '' },
     displayName: { type: String, required: true },
     playerId: { type: String, default: null },
+    avatar: { type: String, default: 'default' },
+    profileImageUrl: { type: String, default: null },
+    level: { type: Number, default: 1 },
+    coins: { type: Number, default: 0 },
     seat: { type: Number, required: true },
     color: {
       type: String,

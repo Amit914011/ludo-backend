@@ -12,10 +12,12 @@ import Announcement from '../models/Announcement.js';
 import AuditLog from '../models/AuditLog.js';
 import Config from '../models/Config.js';
 import Dispute from '../models/Dispute.js';
+import FairPlayFlag from '../models/FairPlayFlag.js';
 import LedgerEntry from '../models/LedgerEntry.js';
 import Match from '../models/Match.js';
 import Progress from '../models/Progress.js';
 import Report from '../models/Report.js';
+import RewardHold from '../models/RewardHold.js';
 import Tournament from '../models/Tournament.js';
 import User from '../models/User.js';
 import UserTag from '../models/UserTag.js';
@@ -28,6 +30,7 @@ import {
   verifyTotpCode,
 } from '../services/adminAuthService.js';
 import { replayMatchById } from '../services/matchReplayService.js';
+import { rejectRewardHold, releaseRewardHold } from '../services/fairPlayService.js';
 import {
   cancelTournament,
   createTournament,
@@ -747,6 +750,82 @@ router.delete('/announcements/:id', requireAdminPermission('announcements:write'
     ip: req.ip,
   });
   return res.status(200).json({ success: true });
+});
+
+// --- Fair Play & Reward Holds ---
+router.get('/fairplay/flags', requireAdminPermission('reports:read'), async (req, res) => {
+  const severity = req.query.severity ? String(req.query.severity) : null;
+  const filter = severity ? { severity } : {};
+  const flags = await FairPlayFlag.find(filter).sort({ createdAt: -1 }).limit(100).lean();
+  return res.status(200).json({ success: true, data: { flags } });
+});
+
+router.patch('/fairplay/flags/:id', requireAdminPermission('reports:write'), async (req, res) => {
+  const { status, note } = req.body || {};
+  if (!['OPEN', 'DISMISSED', 'CONFIRMED', 'ESCALATED'].includes(status)) {
+    return res.status(400).json({ success: false, message: 'Invalid flag status' });
+  }
+  const updated = await FairPlayFlag.findOneAndUpdate(
+    { flagId: req.params.id },
+    { $set: { status, reviewNote: String(note || ''), reviewedBy: req.admin.email, reviewedAt: new Date() } },
+    { returnDocument: 'after' },
+  ).lean();
+  if (!updated) return res.status(404).json({ success: false, message: 'Flag not found' });
+  await recordAudit({
+    actor: req.admin,
+    action: 'fairplay:review_flag',
+    targetType: 'fairplay_flag',
+    targetId: req.params.id,
+    after: { status },
+    reason: note || 'Flag reviewed',
+    ip: req.ip,
+  });
+  return res.status(200).json({ success: true, data: updated });
+});
+
+router.get('/fairplay/holds', requireAdminPermission('reports:read'), async (_req, res) => {
+  const holds = await RewardHold.find({}).sort({ createdAt: -1 }).limit(100).lean();
+  return res.status(200).json({ success: true, data: { holds } });
+});
+
+router.post('/fairplay/holds/:id/release', requireAdminPermission('wallet:adjust'), async (req, res) => {
+  const { reason } = req.body || {};
+  const r = await releaseRewardHold({
+    holdId: req.params.id,
+    actorEmail: req.admin.email,
+    reason,
+  });
+  if (!r.ok) return res.status(r.status || 400).json({ success: false, message: r.message });
+  await recordAudit({
+    actor: req.admin,
+    action: 'fairplay:release_hold',
+    targetType: 'reward_hold',
+    targetId: req.params.id,
+    after: { status: 'RELEASED' },
+    reason,
+    ip: req.ip,
+  });
+  return res.status(200).json({ success: true, data: r.hold });
+});
+
+router.post('/fairplay/holds/:id/reject', requireAdminPermission('reports:write'), async (req, res) => {
+  const { reason } = req.body || {};
+  const r = await rejectRewardHold({
+    holdId: req.params.id,
+    actorEmail: req.admin.email,
+    reason,
+  });
+  if (!r.ok) return res.status(r.status || 400).json({ success: false, message: r.message });
+  await recordAudit({
+    actor: req.admin,
+    action: 'fairplay:reject_hold',
+    targetType: 'reward_hold',
+    targetId: req.params.id,
+    after: { status: 'REJECTED' },
+    reason,
+    ip: req.ip,
+  });
+  return res.status(200).json({ success: true, data: r.hold });
 });
 
 // --- Audit Logs ---

@@ -16,7 +16,7 @@ import {
   rollFairDice,
 } from '../game/ludoRules.js';
 
-const DEFAULT_TURN_WINDOW_MS = 30_000;
+const DEFAULT_TURN_WINDOW_MS = 0;
 const DEFAULT_MAX_CONSECUTIVE_TIMEOUTS = 3;
 
 function serializeMatchState(match) {
@@ -94,6 +94,7 @@ export function createOnlineMatchService(options = {}) {
   const turnWindowMs = options.turnWindowMs ?? DEFAULT_TURN_WINDOW_MS;
   const maxConsecutiveTimeouts =
     options.maxConsecutiveTimeouts ?? DEFAULT_MAX_CONSECUTIVE_TIMEOUTS;
+  const abandonGraceMs = options.abandonGraceMs ?? 15_000;
 
   const emitToUser = options.emitToUser || (() => {});
   const emitToMatch = options.emitToMatch || (() => {});
@@ -107,6 +108,26 @@ export function createOnlineMatchService(options = {}) {
   const matchesById = new Map();
   // userId -> active matchId
   const activeMatchByUser = new Map();
+  // userId -> Set<matchId> explicitly left or settled
+  const leftMatchesByUser = new Map();
+  // matchId -> Timeout when all remaining active players are disconnected
+  const allDisconnectedTimers = new Map();
+  const clearAllDisconnectedTimer = (matchId) => {
+    const timer = allDisconnectedTimers.get(matchId);
+    if (timer) {
+      clearTimeout(timer);
+      allDisconnectedTimers.delete(matchId);
+    }
+  };
+  const markUserLeftMatch = (userId, matchId) => {
+    if (!userId || !matchId) return;
+    let set = leftMatchesByUser.get(userId);
+    if (!set) {
+      set = new Set();
+      leftMatchesByUser.set(userId, set);
+    }
+    set.add(matchId);
+  };
   // matchId -> Timeout
   const turnTimersByMatch = new Map();
   // matchId -> match-time-limit Timeout (Quick mode)
@@ -306,10 +327,12 @@ export function createOnlineMatchService(options = {}) {
     });
 
     for (const p of match.players) {
+      markUserLeftMatch(p.userId, match.matchId);
       if (activeMatchByUser.get(p.userId) === match.matchId) {
         activeMatchByUser.delete(p.userId);
       }
     }
+    clearAllDisconnectedTimer(match.matchId);
     onMatchEnded(match.matchId, match.roomCode);
     return record;
   };
@@ -363,6 +386,7 @@ export function createOnlineMatchService(options = {}) {
       value,
       legalMoves,
       turnId: nextTurnId,
+      turnDeadline: match.turnDeadline,
       threeSixesForfeit,
       auto: Boolean(isAuto),
       state: serializeMatchState(match),
@@ -371,7 +395,6 @@ export function createOnlineMatchService(options = {}) {
 
     if (nextState.phase === 'roll') {
       const nextPlayer = getCurrentTurnPlayer(match);
-      match.seq += 1;
       emitToMatch(match.matchId, 'match:turnChanged', {
         matchId: match.matchId,
         seq: match.seq,
@@ -392,6 +415,7 @@ export function createOnlineMatchService(options = {}) {
       value,
       legalMoves,
       turnId: match.turnId,
+      turnDeadline: match.turnDeadline,
       state: serializeMatchState(match),
     };
   };
@@ -457,6 +481,7 @@ export function createOnlineMatchService(options = {}) {
       extraTurn,
       auto: Boolean(isAuto),
       turnId: nextTurnId,
+      turnDeadline: match.turnDeadline,
       state: stateSnapshot,
     };
     emitToMatch(match.matchId, 'match:tokenMoved', movedEvent);
@@ -483,6 +508,7 @@ export function createOnlineMatchService(options = {}) {
       matchId: match.matchId,
       seq: match.seq,
       turnId: match.turnId,
+      turnDeadline: match.turnDeadline,
       state: stateSnapshot,
       ranking: match.ranking,
     };
@@ -631,6 +657,10 @@ export function createOnlineMatchService(options = {}) {
       username: p.username,
       displayName: p.displayName || p.username,
       playerId: p.playerId || null,
+      avatar: p.avatar || 'default',
+      profileImageUrl: p.profileImageUrl || null,
+      ...(typeof p.level === 'number' ? { level: p.level } : {}),
+      ...(typeof p.coins === 'number' ? { coins: p.coins } : {}),
       seat: p.seat,
       color: p.color,
       connected: p.connected !== false,
@@ -714,6 +744,10 @@ export function createOnlineMatchService(options = {}) {
           userId: m.userId,
           displayName: m.displayName,
           playerId: m.playerId,
+          avatar: m.avatar || 'default',
+          profileImageUrl: m.profileImageUrl || null,
+          ...(typeof m.level === 'number' ? { level: m.level } : {}),
+          ...(typeof m.coins === 'number' ? { coins: m.coins } : {}),
           seat: m.seat,
           color: m.color,
           connected: m.connected,
@@ -955,6 +989,10 @@ export function createOnlineMatchService(options = {}) {
         userId: p.userId,
         displayName: p.displayName,
         playerId: p.playerId,
+        avatar: p.avatar || 'default',
+        profileImageUrl: p.profileImageUrl || null,
+        ...(typeof p.level === 'number' ? { level: p.level } : {}),
+        ...(typeof p.coins === 'number' ? { coins: p.coins } : {}),
         seat: p.seat,
         color: p.color,
         connected: p.connected,
@@ -970,8 +1008,12 @@ export function createOnlineMatchService(options = {}) {
 
   const handleLeave = (user, payload) => {
     const { userId } = user;
+    markUserLeftMatch(userId, payload.matchId);
     const match = matchesById.get(payload.matchId);
     if (!match) {
+      if (activeMatchByUser.get(userId) === payload.matchId) {
+        activeMatchByUser.delete(userId);
+      }
       return {
         ok: false,
         code: 'NOT_IN_MATCH',
@@ -979,8 +1021,11 @@ export function createOnlineMatchService(options = {}) {
       };
     }
 
-    const member = match.players.find((p) => p.userId === userId);
+    const member = (match.players || []).find((p) => p.userId === userId);
     if (!member) {
+      if (activeMatchByUser.get(userId) === match.matchId) {
+        activeMatchByUser.delete(userId);
+      }
       return {
         ok: false,
         code: 'NOT_IN_MATCH',
@@ -995,10 +1040,21 @@ export function createOnlineMatchService(options = {}) {
     }
     leaveMatchChannel(userId, match.matchId);
 
+    // Defensive recovery if stored match state is corrupt
+    if (
+      !match.state ||
+      !Array.isArray(match.state.activeColors) ||
+      !Array.isArray(match.state.winners)
+    ) {
+      finalizeMatch(match, 'abandoned', []);
+      return { ok: true, matchId: match.matchId, recoveredFromCorruptState: true };
+    }
+
     match.seq += 1;
     appendEvent(match, 'forfeit', userId, match.turnId, payload.actionId, {
       color: member.color,
     });
+    persistMatchSnapshot(match);
     emitToMatch(match.matchId, 'match:playerStatus', {
       matchId: match.matchId,
       seq: match.seq,
@@ -1060,25 +1116,31 @@ export function createOnlineMatchService(options = {}) {
     const matchId = activeMatchByUser.get(userId);
     if (!matchId) return null;
     const match = matchesById.get(matchId);
-    if (!match) {
+    if (!match || match.settled || match.state?.phase === 'over') {
       activeMatchByUser.delete(userId);
+      leaveMatchChannel(userId, matchId);
       return null;
     }
 
-    joinMatchChannel(userId, matchId);
     const member = match.players.find((p) => p.userId === userId);
-    if (member && !member.left) {
-      member.connected = true;
-      member.consecutiveTimeouts = 0;
-      member.autoplay = false;
-      match.seq += 1;
-      emitToMatch(matchId, 'match:playerStatus', {
-        matchId,
-        seq: match.seq,
-        userId,
-        status: 'online',
-      });
+    if (!member || member.left) {
+      activeMatchByUser.delete(userId);
+      leaveMatchChannel(userId, matchId);
+      return null;
     }
+
+    clearAllDisconnectedTimer(matchId);
+    joinMatchChannel(userId, matchId);
+    member.connected = true;
+    member.consecutiveTimeouts = 0;
+    member.autoplay = false;
+    match.seq += 1;
+    emitToMatch(matchId, 'match:playerStatus', {
+      matchId,
+      seq: match.seq,
+      userId,
+      status: 'online',
+    });
 
     return {
       matchId: match.matchId,
@@ -1090,6 +1152,10 @@ export function createOnlineMatchService(options = {}) {
         userId: p.userId,
         displayName: p.displayName,
         playerId: p.playerId,
+        avatar: p.avatar || 'default',
+        profileImageUrl: p.profileImageUrl || null,
+        ...(typeof p.level === 'number' ? { level: p.level } : {}),
+        ...(typeof p.coins === 'number' ? { coins: p.coins } : {}),
         seat: p.seat,
         color: p.color,
         connected: p.connected,
@@ -1103,9 +1169,15 @@ export function createOnlineMatchService(options = {}) {
     const matchId = activeMatchByUser.get(userId);
     if (!matchId) return;
     const match = matchesById.get(matchId);
-    if (!match || match.state.phase === 'over' || match.settled) return;
+    if (!match || match.state.phase === 'over' || match.settled) {
+      activeMatchByUser.delete(userId);
+      return;
+    }
     const member = match.players.find((p) => p.userId === userId);
-    if (!member || member.left) return;
+    if (!member || member.left) {
+      activeMatchByUser.delete(userId);
+      return;
+    }
 
     member.connected = false;
     match.seq += 1;
@@ -1116,6 +1188,27 @@ export function createOnlineMatchService(options = {}) {
       status: 'reconnecting',
     });
     persistMatchSnapshot(match);
+
+    const activePlayers = match.players.filter(
+      (p) => !p.left && !match.state.winners.includes(p.color),
+    );
+    if (activePlayers.length > 0 && activePlayers.every((p) => !p.connected)) {
+      clearAllDisconnectedTimer(matchId);
+      const timer = setTimeout(() => {
+        allDisconnectedTimers.delete(matchId);
+        const current = matchesById.get(matchId);
+        if (!current || current.settled || current.state?.phase === 'over') {
+          return;
+        }
+        const remaining = current.players.filter(
+          (p) => !p.left && !current.state.winners.includes(p.color),
+        );
+        if (remaining.length > 0 && remaining.every((p) => !p.connected)) {
+          finalizeMatch(current, 'abandoned', []);
+        }
+      }, abandonGraceMs);
+      allDisconnectedTimers.set(matchId, timer);
+    }
   };
 
   return {
@@ -1133,6 +1226,60 @@ export function createOnlineMatchService(options = {}) {
       [...(matchesById.get(matchId)?.events || [])],
     getSettledRecord: (matchId) => settledRecords.get(matchId) || null,
     getUserMatchId: (userId) => activeMatchByUser.get(userId) || null,
+    hasUserLeftMatch: (userId, matchId) => {
+      if (leftMatchesByUser.get(userId)?.has(matchId)) return true;
+      const m = matchesById.get(matchId);
+      if (!m) return false;
+      const me = m.players?.find((p) => p.userId === userId);
+      return Boolean(m.settled || m.state?.phase === 'over' || !me || me.left);
+    },
+    getActiveMatchForUser: (userId) => {
+      const mid = activeMatchByUser.get(userId);
+      if (!mid) return null;
+      const m = matchesById.get(mid);
+      const me = m?.players?.find((p) => p.userId === userId);
+      if (!m || m.settled || m.state?.phase === 'over' || !me || me.left) {
+        activeMatchByUser.delete(userId);
+        return null;
+      }
+      return {
+        matchId: m.matchId,
+        rulesetId: m.rulesetId,
+        tier: m.tier || 'free',
+        players: m.players.map((p) => ({
+          userId: p.userId,
+          displayName: p.displayName,
+          playerId: p.playerId,
+          avatar: p.avatar || 'default',
+          seat: p.seat,
+          color: p.color,
+          connected: p.connected,
+          left: p.left,
+        })),
+        state: serializeMatchState(m),
+        seq: m.seq,
+        turnId: m.turnId,
+        turnDeadline: m.turnDeadline,
+        startedAt: m.events?.[0]?.ts || Date.now(),
+        canRejoin: true,
+        canLeave: true,
+      };
+    },
+    getAllActiveMatches: () =>
+      Array.from(matchesById.values()).filter(
+        (m) => !m.settled && m.state?.phase !== 'over',
+      ),
+    repairOrphanLocks: () => {
+      let repaired = 0;
+      for (const [uid, mid] of activeMatchByUser.entries()) {
+        const m = matchesById.get(mid);
+        if (!m || m.settled || m.state?.phase === 'over') {
+          activeMatchByUser.delete(uid);
+          repaired += 1;
+        }
+      }
+      return repaired;
+    },
     dispose: () => {
       for (const timer of turnTimersByMatch.values()) {
         clearTimeout(timer);
@@ -1142,6 +1289,10 @@ export function createOnlineMatchService(options = {}) {
         clearTimeout(timer);
       }
       matchTimersByMatch.clear();
+      for (const timer of allDisconnectedTimers.values()) {
+        clearTimeout(timer);
+      }
+      allDisconnectedTimers.clear();
       matchesById.clear();
       activeMatchByUser.clear();
     },

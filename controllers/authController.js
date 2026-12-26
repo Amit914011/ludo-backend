@@ -4,6 +4,11 @@ import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import User from '../models/User.js';
 import {
+  deleteAvatarImageByUrl,
+  saveAvatarImage,
+  validateAndDecodeAvatarImage,
+} from '../services/mediaStorageService.js';
+import {
   ensureWalletForUser,
   getWelcomeBonusCoins,
 } from '../services/walletService.js';
@@ -51,6 +56,25 @@ const createToken = (user) => {
   );
 };
 
+const createRefreshToken = (user) => {
+  if (!process.env.JWT_SECRET) {
+    throw new Error('JWT_SECRET is not configured');
+  }
+
+  return jwt.sign(
+    {
+      sub: user._id.toString(),
+      type: 'refresh',
+      tokenVersion: typeof user.tokenVersion === 'number' ? user.tokenVersion : 0,
+    },
+    process.env.JWT_SECRET,
+    {
+      expiresIn: '30d',
+      algorithm: 'HS256',
+    }
+  );
+};
+
 const publicUser = (user) => ({
   id: user._id.toString(),
   playerId: user.playerId || null,
@@ -63,6 +87,7 @@ const publicUser = (user) => ({
   onboardingCompleted: Boolean(user.onboardingCompleted),
   termsAcceptedAt: user.termsAcceptedAt || null,
   avatar: user.avatar,
+  profileImageUrl: user.profileImageUrl || null,
   countryCode: user.countryCode,
   preferredLanguage: user.preferredLanguage,
   level: user.level,
@@ -170,6 +195,7 @@ export const register = async (req, res) => {
     await ensureWalletForUser(user._id, { isNewRegistration: true });
 
     const token = createToken(user);
+    const refreshTokenValue = createRefreshToken(user);
 
     return res.status(201).json({
       success: true,
@@ -177,6 +203,7 @@ export const register = async (req, res) => {
       data: {
         user: publicUser(user),
         accessToken: token,
+        refreshToken: refreshTokenValue,
         tokenType: 'Bearer',
         expiresIn: 900,
       },
@@ -260,6 +287,7 @@ export const login = async (req, res) => {
     }
 
     const token = createToken(user);
+    const refreshTokenValue = createRefreshToken(user);
 
     return res.status(200).json({
       success: true,
@@ -267,6 +295,7 @@ export const login = async (req, res) => {
       data: {
         user: publicUser(user),
         accessToken: token,
+        refreshToken: refreshTokenValue,
         tokenType: 'Bearer',
         expiresIn: 900,
       },
@@ -325,6 +354,7 @@ export const getMe = async (req, res) => {
 export const updateMe = async (req, res) => {
   try {
     const allowedFields = [
+      'username',
       'displayName',
       'avatar',
       'preferredLanguage',
@@ -342,7 +372,7 @@ export const updateMe = async (req, res) => {
       return res.status(400).json({
         success: false,
         message:
-          'Only displayName, avatar, preferredLanguage, countryCode, acceptTerms and completeOnboarding can be updated',
+          'Only username, displayName, avatar, preferredLanguage, countryCode, acceptTerms and completeOnboarding can be updated',
       });
     }
 
@@ -404,6 +434,31 @@ export const updateMe = async (req, res) => {
         });
       }
 
+      if (key === 'username') {
+        const cleanUsername = value.trim().toLowerCase();
+        if (!/^[a-z0-9_]{3,24}$/.test(cleanUsername)) {
+          return res.status(400).json({
+            success: false,
+            message:
+              'Username must be 3-24 characters using lowercase letters, numbers, or underscores',
+          });
+        }
+        if (cleanUsername !== user.username) {
+          const taken = await User.findOne({
+            username: cleanUsername,
+            _id: { $ne: user._id },
+          }).select('_id');
+          if (taken) {
+            return res.status(409).json({
+              success: false,
+              message: 'Username is already taken',
+            });
+          }
+          user.username = cleanUsername;
+        }
+        continue;
+      }
+
       user[key] = value.trim();
     }
 
@@ -424,6 +479,13 @@ export const updateMe = async (req, res) => {
       },
     });
   } catch (error) {
+    if (error.code === 11000) {
+      return res.status(409).json({
+        success: false,
+        message: 'Username is already taken',
+      });
+    }
+
     if (error.name === 'ValidationError') {
       return res.status(400).json({
         success: false,
@@ -491,8 +553,88 @@ export const deleteMe = async (req, res) => {
   }
 };
 
+export const refreshSession = async (req, res) => {
+  try {
+    const { refreshToken } = req.body || {};
+    if (typeof refreshToken !== 'string' || !refreshToken.trim()) {
+      return res.status(400).json({
+        success: false,
+        message: 'Refresh token is required',
+      });
+    }
+    if (!process.env.JWT_SECRET) {
+      return res.status(500).json({
+        success: false,
+        message: 'Authentication service is not configured.',
+      });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(refreshToken.trim(), process.env.JWT_SECRET, {
+        algorithms: ['HS256'],
+      });
+    } catch {
+      return res.status(401).json({
+        success: false,
+        message: 'Refresh token is invalid or expired.',
+      });
+    }
+
+    if (!decoded?.sub || decoded.type !== 'refresh') {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid refresh token.',
+      });
+    }
+
+    const user = await User.findById(decoded.sub);
+    if (!user || user.accountStatus !== 'active') {
+      return res.status(401).json({
+        success: false,
+        message: 'Account is not active.',
+      });
+    }
+
+    const userTokenVersion =
+      typeof user.tokenVersion === 'number' ? user.tokenVersion : 0;
+    const tokenVersion =
+      typeof decoded.tokenVersion === 'number' ? decoded.tokenVersion : 0;
+    if (userTokenVersion !== tokenVersion) {
+      return res.status(401).json({
+        success: false,
+        message: 'Session has been revoked. Please log in again.',
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Session refreshed',
+      data: {
+        user: publicUser(user),
+        accessToken: createToken(user),
+        refreshToken: createRefreshToken(user),
+        tokenType: 'Bearer',
+        expiresIn: 900,
+      },
+    });
+  } catch (error) {
+    console.error('Refresh session error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to refresh session',
+    });
+  }
+};
+
 export const logout = async (req, res) => {
   try {
+    if (req.user?.userId) {
+      await User.updateOne(
+        { _id: req.user.userId },
+        { $inc: { tokenVersion: 1 } },
+      );
+    }
     return res.status(200).json({
       success: true,
       message: 'Logout successful. Please clear the saved session.',
@@ -503,6 +645,142 @@ export const logout = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: 'Unable to log out',
+    });
+  }
+};
+
+// UPLOAD / REPLACE CUSTOM PROFILE PHOTO
+export const uploadAvatarPhoto = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.userId);
+    if (!user || user.accountStatus !== 'active') {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found or account inactive',
+      });
+    }
+
+    const validated = validateAndDecodeAvatarImage(req.body || {});
+    if (!validated.ok) {
+      return res.status(validated.status).json({
+        success: false,
+        code: validated.code,
+        message: validated.message,
+      });
+    }
+
+    const prevUrl = user.profileImageUrl;
+    const saved = await saveAvatarImage({
+      userId: user._id.toString(),
+      ext: validated.ext,
+      buffer: validated.buffer,
+    });
+
+    user.profileImageUrl = saved.url;
+    await user.save();
+
+    if (prevUrl && prevUrl !== saved.url) {
+      await deleteAvatarImageByUrl(prevUrl);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Profile photo updated successfully',
+      data: {
+        user: publicUser(user),
+      },
+    });
+  } catch (error) {
+    console.error('Upload avatar photo error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to upload profile photo',
+    });
+  }
+};
+
+// REMOVE CUSTOM PROFILE PHOTO (REVERT TO SELECTED AVATAR)
+export const removeAvatarPhoto = async (req, res) => {
+  try {
+    const user = await User.findById(req.user.userId);
+    if (!user || user.accountStatus !== 'active') {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found or account inactive',
+      });
+    }
+
+    const prevUrl = user.profileImageUrl;
+    user.profileImageUrl = null;
+    await user.save();
+
+    if (prevUrl) {
+      await deleteAvatarImageByUrl(prevUrl);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: 'Custom profile photo removed',
+      data: {
+        user: publicUser(user),
+      },
+    });
+  } catch (error) {
+    console.error('Remove avatar photo error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to remove profile photo',
+    });
+  }
+};
+
+// CHANGE PASSWORD (AUTHENTICATED)
+export const changePassword = async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    if (
+      typeof currentPassword !== 'string' ||
+      typeof newPassword !== 'string' ||
+      !currentPassword ||
+      newPassword.length < 8 ||
+      newPassword.length > 128
+    ) {
+      return res.status(400).json({
+        success: false,
+        message:
+          'Current password and a new password (8-128 characters) are required',
+      });
+    }
+
+    const user = await User.findById(req.user.userId).select('+passwordHash');
+    if (!user || user.accountStatus !== 'active') {
+      return res.status(404).json({
+        success: false,
+        message: 'User not found or account inactive',
+      });
+    }
+
+    const matches = await bcrypt.compare(currentPassword, user.passwordHash);
+    if (!matches) {
+      return res.status(401).json({
+        success: false,
+        message: 'Current password is incorrect',
+      });
+    }
+
+    user.passwordHash = await bcrypt.hash(newPassword, 12);
+    user.passwordChangedAt = new Date();
+    await user.save();
+
+    return res.status(200).json({
+      success: true,
+      message: 'Password updated successfully',
+    });
+  } catch (error) {
+    console.error('Change password error:', error.message);
+    return res.status(500).json({
+      success: false,
+      message: 'Unable to update password',
     });
   }
 };

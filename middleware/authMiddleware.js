@@ -13,7 +13,7 @@ const authMiddleware = (req, res, next) => {
       });
     }
 
-    // 2. Token extract karo
+    // 2. Extract token
     const token = authHeader.slice(7).trim();
 
     if (!token) {
@@ -33,7 +33,7 @@ const authMiddleware = (req, res, next) => {
       });
     }
 
-    // 4. Token verify karo
+    // 4. Verify token
     const decoded = jwt.verify(
       token,
       process.env.JWT_SECRET,
@@ -42,7 +42,7 @@ const authMiddleware = (req, res, next) => {
       }
     );
 
-    // 5. Token mein user ID hona zaroori hai
+    // 5. Token must contain user ID
     if (!decoded.sub) {
       return res.status(401).json({
         success: false,
@@ -50,13 +50,13 @@ const authMiddleware = (req, res, next) => {
       });
     }
 
-    // 6. User information request ke saath attach karo
+    // 6. Attach user information to request
     req.user = {
       userId: decoded.sub,
       role: decoded.role,
     };
 
-    // 7. Agle controller par jao
+    // 7. Proceed to next controller
     return next();
   } catch (error) {
     if (

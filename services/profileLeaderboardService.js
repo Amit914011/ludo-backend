@@ -93,7 +93,7 @@ export async function getMyFullProfile(rawUserId) {
   const userId = String(rawUserId);
   const user = await User.findById(userId)
     .select(
-      'username displayName playerId avatar countryCode level experience wallet',
+      'username displayName playerId avatar profileImageUrl countryCode level experience wallet',
     )
     .lean();
   if (!user) return null;
@@ -109,6 +109,7 @@ export async function getMyFullProfile(rawUserId) {
     displayName: user.displayName || user.username,
     playerId: user.playerId || null,
     avatar: user.avatar || 'default',
+    profileImageUrl: user.profileImageUrl || null,
     countryCode: user.countryCode || null,
     level: progress.level,
     xp: progress.xp,

@@ -54,4 +54,13 @@ router.get('/rewards', async (_req, res) => {
   }
 });
 
+router.get('/live-stats', (req, res) => {
+  const getCount = req.app?.locals?.getGatewayOnlineCount;
+  const onlinePlayers = typeof getCount === 'function' ? Number(getCount()) || 0 : 0;
+  return res.status(200).json({
+    success: true,
+    data: { onlinePlayers },
+  });
+});
+
 export default router;

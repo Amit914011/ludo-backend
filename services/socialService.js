@@ -62,7 +62,7 @@ export async function updatePrivacySettings(userId, { showOnlineStatus }) {
   const doc = await UserPrivacy.findOneAndUpdate(
     { userId: uid },
     { $set: { showOnlineStatus: Boolean(showOnlineStatus) } },
-    { upsert: true, new: true },
+    { upsert: true, returnDocument: 'after' },
   ).lean();
   return {
     showOnlineStatus: doc.showOnlineStatus !== false,
@@ -335,7 +335,7 @@ export async function blockUser({ blockerId, targetUserId, reason = '' }) {
   await Block.findOneAndUpdate(
     { blockerId: bid, blockedId: tid },
     { $set: { reason: String(reason || '').slice(0, 200) } },
-    { upsert: true, new: true },
+    { upsert: true, returnDocument: 'after' },
   );
 
   // Blocking removes any existing friendship or pending request.
