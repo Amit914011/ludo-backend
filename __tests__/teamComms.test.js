@@ -528,4 +528,71 @@ describe('Team-Only Text Chat & WebRTC Voice Signaling (Socket.IO)', () => {
     });
     assert.equal(missingCreds.iceServers.length, 1);
   });
+
+  test('teamVoice:status broadcasts muted/unmuted/disconnected to authorized teammates only and rejects outsiders', async () => {
+    const { matchId, s1, s2, s3 } = await start4pMatch();
+    const s5 = await connect('u5');
+
+    // Cannot set non-disconnected status before joining voice
+    const notInVoice = await emitAck(s1, 'teamVoice:status', {
+      matchId,
+      status: 'muted',
+      actionId: 'vs-not-in',
+    });
+    assert.equal(notInVoice.ok, false);
+    assert.equal(notInVoice.code, 'NOT_IN_VOICE');
+
+    // Join voice on Team A (u1 and u3)
+    await emitAck(s1, 'teamVoice:join', {
+      matchId,
+      status: 'muted',
+      actionId: 'vj-1',
+    });
+    const j3 = await emitAck(s3, 'teamVoice:join', {
+      matchId,
+      status: 'muted',
+      actionId: 'vj-3',
+    });
+    assert.equal(j3.ok, true);
+    assert.equal(j3.peerStatuses.u1, 'muted');
+
+    let oppSawStatus = false;
+    s2.on('teamVoice:status', () => {
+      oppSawStatus = true;
+    });
+
+    const mateUnmuteP = new Promise((resolve) =>
+      s3.once('teamVoice:status', resolve),
+    );
+    const stOk = await emitAck(s1, 'teamVoice:status', {
+      matchId,
+      status: 'unmuted',
+      actionId: 'vs-1',
+    });
+    assert.equal(stOk.ok, true);
+    const evt = await mateUnmuteP;
+    assert.equal(evt.matchId, matchId);
+    assert.equal(evt.team, 'team_a');
+    assert.equal(evt.userId, 'u1');
+    assert.equal(evt.status, 'unmuted');
+    assert.equal(oppSawStatus, false);
+
+    // Outsider rejected
+    const outRes = await emitAck(s5, 'teamVoice:status', {
+      matchId,
+      status: 'unmuted',
+      actionId: 'vs-out',
+    });
+    assert.equal(outRes.ok, false);
+    assert.equal(outRes.code, 'NOT_IN_MATCH');
+
+    // Leaving voice broadcasts disconnected to remaining teammate
+    const mateDiscP = new Promise((resolve) =>
+      s3.once('teamVoice:status', resolve),
+    );
+    await emitAck(s1, 'teamVoice:leave', { matchId, actionId: 'vl-1' });
+    const discEvt = await mateDiscP;
+    assert.equal(discEvt.userId, 'u1');
+    assert.equal(discEvt.status, 'disconnected');
+  });
 });

@@ -707,6 +707,7 @@ export function attachGameGateway(httpServer, options = {}) {
           'teamVoice:iceCandidate': () =>
             teamComms.relaySignal(user, 'teamVoice:iceCandidate', payload),
           'teamVoice:leave': () => teamComms.leaveVoice(user, payload),
+          'teamVoice:status': () => teamComms.setVoiceStatus(user, payload),
         };
 
         if (

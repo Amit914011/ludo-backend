@@ -89,6 +89,8 @@ export function createTeamCommsService(options = {}) {
   const chatHistory = new Map();
   // `${matchId}:${team}` -> Set<userId>
   const voicePeers = new Map();
+  // `${matchId}:${team}` -> Map<userId, 'unmuted' | 'muted' | 'disconnected'>
+  const voiceStatusByKey = new Map();
   // userId -> Set<`${matchId}:${team}`>
   const userVoiceSessions = new Map();
 
@@ -306,7 +308,7 @@ export function createTeamCommsService(options = {}) {
     return { ok: true, matchId };
   };
 
-  const joinVoice = (user, { matchId }) => {
+  const joinVoice = (user, { matchId, status }) => {
     const auth = authorizeTeamMember(matchId, user.userId);
     if (!auth.ok) return auth;
 
@@ -329,6 +331,15 @@ export function createTeamCommsService(options = {}) {
     const alreadyJoined = peers.has(user.userId);
     peers.add(user.userId);
 
+    let statusMap = voiceStatusByKey.get(key);
+    if (!statusMap) {
+      statusMap = new Map();
+      voiceStatusByKey.set(key, statusMap);
+    }
+    if (status === 'muted' || status === 'unmuted') {
+      statusMap.set(user.userId, status);
+    }
+
     let sessions = userVoiceSessions.get(user.userId);
     if (!sessions) {
       sessions = new Set();
@@ -337,6 +348,10 @@ export function createTeamCommsService(options = {}) {
     sessions.add(key);
 
     const otherPeerIds = [...peers].filter((id) => id !== user.userId);
+    const peerStatuses = {};
+    for (const peerId of otherPeerIds) {
+      peerStatuses[peerId] = statusMap.get(peerId) || 'disconnected';
+    }
     if (!alreadyJoined) {
       for (const peerId of otherPeerIds) {
         emitToUser(peerId, 'teamVoice:peerJoined', {
@@ -354,7 +369,56 @@ export function createTeamCommsService(options = {}) {
       team: auth.team,
       iceServers: ice.iceServers,
       peers: otherPeerIds,
+      peerStatuses,
     };
+  };
+
+  const setVoiceStatus = (user, { matchId, status }) => {
+    const auth = authorizeTeamMember(matchId, user.userId);
+    if (!auth.ok) return auth;
+
+    if (status !== 'unmuted' && status !== 'muted' && status !== 'disconnected') {
+      return {
+        ok: false,
+        code: 'INVALID_STATUS',
+        message: 'Invalid voice status.',
+      };
+    }
+
+    const key = teamKey(matchId, auth.team);
+    const peers = voicePeers.get(key);
+    if (status !== 'disconnected' && (!peers || !peers.has(user.userId))) {
+      return {
+        ok: false,
+        code: 'NOT_IN_VOICE',
+        message: 'Join voice session before updating microphone status.',
+      };
+    }
+
+    let statusMap = voiceStatusByKey.get(key);
+    if (!statusMap) {
+      statusMap = new Map();
+      voiceStatusByKey.set(key, statusMap);
+    }
+    if (status === 'disconnected') {
+      statusMap.delete(user.userId);
+    } else {
+      statusMap.set(user.userId, status);
+    }
+
+    if (peers) {
+      for (const peerId of peers) {
+        if (peerId === user.userId) continue;
+        emitToUser(peerId, 'teamVoice:status', {
+          matchId,
+          team: auth.team,
+          userId: user.userId,
+          status,
+        });
+      }
+    }
+
+    return { ok: true, matchId, team: auth.team, status };
   };
 
   const relaySignal = (user, eventName, payload) => {
@@ -407,12 +471,25 @@ export function createTeamCommsService(options = {}) {
   };
 
   const leaveVoiceKey = (userId, key) => {
+    const statusMap = voiceStatusByKey.get(key);
+    if (statusMap) {
+      statusMap.delete(userId);
+      if (statusMap.size === 0) {
+        voiceStatusByKey.delete(key);
+      }
+    }
     const peers = voicePeers.get(key);
     if (peers && peers.has(userId)) {
       peers.delete(userId);
       const [matchId, team] = key.split(':');
       for (const peerId of peers) {
         emitToUser(peerId, 'teamVoice:peerLeft', { matchId, team, userId });
+        emitToUser(peerId, 'teamVoice:status', {
+          matchId,
+          team,
+          userId,
+          status: 'disconnected',
+        });
       }
       if (peers.size === 0) {
         voicePeers.delete(key);
@@ -453,6 +530,7 @@ export function createTeamCommsService(options = {}) {
     for (const team of CONVERSATION_CHANNELS) {
       const key = teamKey(matchId, team);
       chatHistory.delete(key);
+      voiceStatusByKey.delete(key);
       const peers = voicePeers.get(key);
       if (peers) {
         for (const uid of [...peers]) {
@@ -469,6 +547,7 @@ export function createTeamCommsService(options = {}) {
     setTyping,
     leaveChat,
     joinVoice,
+    setVoiceStatus,
     relaySignal,
     leaveVoice,
     removeUserFromMatch,

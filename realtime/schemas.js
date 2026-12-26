@@ -307,9 +307,17 @@ const EVENT_SCHEMAS = {
   },
   'teamVoice:join': {
     required: ['matchId', 'actionId'],
-    optional: [],
+    optional: ['status'],
     validate: (p) => {
       if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (
+        p.status !== undefined &&
+        p.status !== 'muted' &&
+        p.status !== 'unmuted' &&
+        p.status !== 'disconnected'
+      ) {
+        return 'invalid status';
+      }
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
       return null;
     },
@@ -358,6 +366,22 @@ const EVENT_SCHEMAS = {
     optional: [],
     validate: (p) => {
       if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
+      return null;
+    },
+  },
+  'teamVoice:status': {
+    required: ['matchId', 'status', 'actionId'],
+    optional: [],
+    validate: (p) => {
+      if (!isNonEmptyString(p.matchId, 64)) return 'invalid matchId';
+      if (
+        p.status !== 'unmuted' &&
+        p.status !== 'muted' &&
+        p.status !== 'disconnected'
+      ) {
+        return 'invalid status';
+      }
       if (!isNonEmptyString(p.actionId, 64)) return 'invalid actionId';
       return null;
     },
